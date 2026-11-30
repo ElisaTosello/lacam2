@@ -37,7 +37,7 @@ HNode::HNode(const Config& _C, const std::vector<uint>& _K,
              HNode* _parent, const uint _g, const uint _h,
              const PriorityReset reset,
              const std::vector<std::vector<int> >* deadlines,
-             const bool release)
+             const bool elevate)
     : C(_C),
       K(_K),
       W(_W),
@@ -61,17 +61,11 @@ HNode::HNode(const Config& _C, const std::vector<uint>& _K,
 
   // slack-based order: deadline of the next waypoint minus the earliest
   // arrival there; t is common to all the agents, it does not change the order
-  if (deadlines != nullptr) {
+  if (deadlines != nullptr && !elevate) {
     const float DONE = -1e9;  // agents done: last
     for (uint i = 0; i < N; ++i) {
       const bool done = ins->intermediates_done(K, i) && C[i] == ins->goals[i];
-      int to_go = D.get_wp(i, K[i], C[i]);
-      if (release) {
-        // the event cannot fire before its window opens; INF: blocked by a
-        // predecessor of another agent, release unknown, distance only
-        const auto r = event_release(*ins, K, W, i);
-        if (r < TemporalNetwork::INF) to_go = std::max(to_go, r);
-      }
+      const int to_go = D.get_wp(i, K[i], C[i]);
       const int slack = (*deadlines)[i][K[i]] - ((int)t + to_go);
       priorities[i] = done ? DONE : -(float)slack;
     }
@@ -87,10 +81,21 @@ HNode::HNode(const Config& _C, const std::vector<uint>& _K,
     return;
   }
 
+  // base value of the PIBT priorities: distance to go along the sequence;
+  // slack_pibt: T* - dl[i][K[i]] + distance to the next waypoint, i.e., T* -
+  // slack at t = 0 (T* = dl[i][m_i - 1]), the same without STN (T* - dl is
+  // the remaining travel); non-negative since dl <= T*
+  const bool slack = deadlines != nullptr;
+  auto base = [&](uint i) {
+    if (!slack) return (float)D.h(i, K[i], C[i]) / N;
+    const auto& dl = (*deadlines)[i];
+    return (float)(dl.back() - dl[K[i]] + (int)D.get_wp(i, K[i], C[i])) / N;
+  };
+
   // set priorities
   if (parent == nullptr) {
     // initialize
-    for (uint i = 0; i < N; ++i) priorities[i] = (float)D.h(i, K[i], C[i]) / N;
+    for (uint i = 0; i < N; ++i) priorities[i] = base(i);
   } else {
     // dynamic priorities, akin to PIBT
     for (size_t i = 0; i < N; ++i) {
@@ -102,7 +107,12 @@ HNode::HNode(const Config& _C, const std::vector<uint>& _K,
       const bool early =
           ins->stn != nullptr && !done &&
           event_release(*ins, K, W, i) > (int)D.get_wp(i, K[i], C[i]);
-      if (early) {
+      if (!done && reached_wp && slack) {
+        // slack_pibt, new waypoint: its own deadline sets the priority, also
+        // when the agent has to wait there ('early' applies from the next
+        // step on, otherwise the new deadline would be ignored)
+        priorities[i] = base(i);
+      } else if (early) {
         priorities[i] = parent->priorities[i];
       } else if (!done && !reached_wp) {
         priorities[i] = parent->priorities[i] + 1;
@@ -185,11 +195,11 @@ Solution Planner::solve(std::string& additional_info)
   init_alive = init_alive && meets_deadlines(ins->starts, K_init, W_init);
   // deadlines for the slack-based order, nullptr: distance-based
   const auto deadlines = PRIORITY != PRIO_DIST ? &wp_deadline : nullptr;
-  const bool release = PRIORITY == PRIO_SLACK_RELEASE;
+  const bool elevate = PRIORITY == PRIO_SLACK_PIBT;
   auto H_init =
       new HNode(ins->starts, K_init, W_init, ins, D, nullptr, 0,
                 get_h_value(ins->starts, K_init, W_init), WP_RESET, deadlines,
-                release);
+                elevate);
   if (init_alive) OPEN.push(H_init);  // otherwise, no solution
   EXPLORED.insert(H_init, hash_state(H_init->C, H_init->K, H_init->W));
 
@@ -260,7 +270,7 @@ Solution Planner::solve(std::string& additional_info)
       // insert new search node
       const auto H_new = new HNode(
           C_new, K_new, W_new, ins, D, H, H->g + get_edge_cost(H, C_new),
-          get_h_value(C_new, K_new, W_new), WP_RESET, deadlines, release);
+          get_h_value(C_new, K_new, W_new), WP_RESET, deadlines, elevate);
       EXPLORED.insert(H_new, hash_new);
       if (H_goal == nullptr || H_new->f < H_goal->f) OPEN.push(H_new);
     }
@@ -659,8 +669,8 @@ std::ostream& operator<<(std::ostream& os, const PriorityMode mode)
     os << "dist";
   } else if (mode == PRIO_SLACK) {
     os << "slack";
-  } else if (mode == PRIO_SLACK_RELEASE) {
-    os << "slack_release";
+  } else if (mode == PRIO_SLACK_PIBT) {
+    os << "slack_pibt";
   }
   return os;
 }

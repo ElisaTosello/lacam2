@@ -144,13 +144,14 @@ TEST(STN, completion_lower_bounds)
   ASSERT_EQ(get_info(info_s, "priority"), "slack");
   ASSERT_EQ(get_info(info_s, "target_makespan"), "8");
   ASSERT_EQ(get_info(info, "priority"), "");  // default output unchanged
-  auto info_r = std::string();
-  const auto sol_r = solve(ins, info_r, 0, nullptr, nullptr, OBJ_MAKESPAN,
-                           0.001, WP_RESET_EACH, PRIO_SLACK_RELEASE);
-  ASSERT_TRUE(is_feasible_solution(ins, sol_r, 1));
-  ASSERT_EQ(get_makespan(sol_r), 8);
-  ASSERT_EQ(get_info(info_r, "optimal"), "1");
-  ASSERT_EQ(get_info(info_r, "priority"), "slack_release");
+  auto info_p = std::string();
+  const auto sol_p = solve(ins, info_p, 0, nullptr, nullptr, OBJ_MAKESPAN,
+                           0.001, WP_RESET_EACH, PRIO_SLACK_PIBT);
+  ASSERT_TRUE(is_feasible_solution(ins, sol_p, 1));
+  ASSERT_EQ(get_makespan(sol_p), 8);
+  ASSERT_EQ(get_info(info_p, "optimal"), "1");
+  ASSERT_EQ(get_info(info_p, "priority"), "slack_pibt");
+  ASSERT_EQ(get_info(info_p, "target_makespan"), "8");
 
   // without STN, the usual lower bounds
   ins.stn = nullptr;
@@ -224,31 +225,43 @@ TEST(STN, slack_priorities)
     for (auto k : idx) C.push_back(ins.G.U[k]);
     return C;
   };
-  // configuration at t, slack (or DONE), order; the same with release
+  // configuration at t, slack (or DONE), order
   struct Step {
     Config C;
     std::vector<float> slack;
     std::vector<uint> order;
-    std::vector<float> slack_rel;
   };
   const auto steps = std::vector<Step>({
-      // with release, agents 0 and 2 are blocked (predecessor not fired)
-      {config({xy(0, 0), xy(7, 7), xy(0, 7)}), {2, 0, 6}, {1, 0, 2}, {2, 0, 6}},
-      {config({xy(1, 0), xy(7, 6), xy(0, 6)}), {2, 0, 6}, {1, 0, 2}, {2, 0, 6}},
-      // agent 1 registers: deadline of its final goal; with release, agent
-      // 0 cannot register before t = 5, i.e., in 3 steps instead of 1
-      {config({xy(2, 0), xy(7, 5), xy(0, 6)}), {2, 4, 5}, {0, 1, 2}, {0, 4, 5}},
+      {config({xy(0, 0), xy(7, 7), xy(0, 7)}), {2, 0, 6}, {1, 0, 2}},
+      {config({xy(1, 0), xy(7, 6), xy(0, 6)}), {2, 0, 6}, {1, 0, 2}},
+      // agent 1 registers: deadline of its final goal
+      {config({xy(2, 0), xy(7, 5), xy(0, 6)}), {2, 4, 5}, {0, 1, 2}},
       // agents 1 and 2 tie: order of the parent
-      {config({xy(3, 0), xy(7, 6), xy(0, 6)}), {2, 4, 4}, {0, 1, 2}, {0, 4, 4}},
-      // waiting agents lose one per step, not with a known release (agent 0)
-      {config({xy(3, 0), xy(7, 7), xy(0, 6)}), {1, DONE, 3}, {0, 2, 1},
-       {0, DONE, 3}},
+      {config({xy(3, 0), xy(7, 6), xy(0, 6)}), {2, 4, 4}, {0, 1, 2}},
+      // waiting agents lose one per step
+      {config({xy(3, 0), xy(7, 7), xy(0, 6)}), {1, DONE, 3}, {0, 2, 1}},
       // agents 0 and 2 register
-      {config({xy(3, 0), xy(7, 7), xy(0, 6)}), {0, DONE, 2}, {0, 2, 1},
-       {0, DONE, 2}},
+      {config({xy(3, 0), xy(7, 7), xy(0, 6)}), {0, DONE, 2}, {0, 2, 1}},
   });
+  // slack_pibt, same steps: (T* - slack) / N at the root and at each reached
+  // waypoint, +1 per step unless early (as dist), fractional part when done;
+  // decreasing priority (order not checked on ties: unstable sort, as dist)
+  const auto pibt =
+      std::vector<std::pair<std::vector<float>, std::vector<uint> > >({
+          // (8 - 5 + 3) / 3, (8 - 2 + 2) / 3, (8 - 7 + 1) / 3
+          {{6.f / 3, 8.f / 3, 2.f / 3}, {1, 0, 2}},
+          // agents 0 and 2 early: predecessor not fired, release unknown
+          {{6.f / 3, 8.f / 3 + 1, 2.f / 3}, {1, 0, 2}},
+          // agent 1 registers: (8 - 8 + 2) / 3; agent 0 early, release in 3
+          {{6.f / 3, 2.f / 3, 2.f / 3}, {}},
+          {{6.f / 3, 2.f / 3 + 1, 2.f / 3}, {0, 1, 2}},
+          // agent 1 done: fractional part
+          {{6.f / 3, 2.f / 3, 2.f / 3}, {}},
+          // agents 0 and 2 register: (8 - 8 + 3) / 3, (8 - 8 + 1) / 3
+          {{3.f / 3, 2.f / 3, 1.f / 3}, {0, 1, 2}},
+      });
 
-  for (bool release : {false, true}) {
+  for (const bool elevate : {false, true}) {  // slack, slack_pibt
     auto K = std::vector<uint>();
     auto W = Windows();
     ASSERT_TRUE(initial_state(ins, K, W));
@@ -258,14 +271,24 @@ TEST(STN, slack_priorities)
       prune_windows(ins, D, steps[t].C, K, W);  // as in the planner
       HNode* parent = t > 0 ? nodes.back().get() : nullptr;
       nodes.emplace_back(new HNode(steps[t].C, K, W, &ins, D, parent, t, 0,
-                                   WP_RESET_EACH, &dl, release));
+                                   WP_RESET_EACH, &dl, elevate));
       const auto H = nodes.back().get();
       ASSERT_EQ(H->t, t);
+      if (elevate) {
+        for (uint i = 0; i < ins.N; ++i)
+          ASSERT_NEAR(H->priorities[i], pibt[t].first[i], 1e-5)
+              << "t=" << t << " i=" << i;
+        for (uint r = 1; r < ins.N; ++r)
+          ASSERT_GE(H->priorities[H->order[r - 1]], H->priorities[H->order[r]])
+              << "t=" << t;
+        if (!pibt[t].second.empty())
+          ASSERT_EQ(H->order, pibt[t].second) << "t=" << t;
+        continue;
+      }
       auto slack = H->priorities;
       for (auto& s : slack)
         if (s != DONE) s = -s;
-      ASSERT_EQ(slack, release ? steps[t].slack_rel : steps[t].slack)
-          << "t=" << t << " release=" << release;
+      ASSERT_EQ(slack, steps[t].slack) << "t=" << t;
       ASSERT_EQ(H->order, steps[t].order) << "t=" << t;
     }
     ASSERT_EQ(K, std::vector<uint>({1, 1, 1}));  // all registered at t = 5
@@ -406,7 +429,7 @@ TEST(STN, random_chain)
     ins.stn = make_stn(ins, text);
     ASSERT_TRUE(ins.stn->valid) << ins.stn->error;
 
-    for (auto prio : {PRIO_DIST, PRIO_SLACK, PRIO_SLACK_RELEASE}) {
+    for (auto prio : {PRIO_DIST, PRIO_SLACK, PRIO_SLACK_PIBT}) {
       auto info = std::string();
       const auto deadline = Deadline(5000);
       const auto sol = solve(ins, info, 0, &deadline, &MT, OBJ_NONE, 0.001,

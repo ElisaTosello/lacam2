@@ -38,13 +38,14 @@ int main(int argc, char* argv[])
           "PIBT order of the agents: dist (distance to go, elevated each "
           "step) | slack (deadline of the next waypoint w.r.t. the target "
           "makespan, max of the completion lower bounds, minus the earliest "
-          "arrival there) | slack_release (as slack, the arrival also waits "
-          "for the release of the next event when known)")
+          "arrival there) | slack_pibt (dist "
+          "elevation, the value at the start and at each reached waypoint "
+          "from the slack; dist without waypoints and STN)")
       .default_value(std::string("dist"))
       .action([](const std::string& value) {
-        if (value == "dist" || value == "slack" || value == "slack_release")
+        if (value == "dist" || value == "slack" || value == "slack_pibt")
           return value;
-        throw std::runtime_error("--priority: dist, slack or slack_release");
+        throw std::runtime_error("--priority: dist, slack or slack_pibt");
       });
   program.add_argument("-N", "--num").help("number of agents").required();
   program.add_argument("-s", "--seed")
@@ -106,9 +107,9 @@ int main(int argc, char* argv[])
           ? WP_RESET_FINAL
           : WP_RESET_EACH;
   const auto priority_name = program.get<std::string>("priority");
-  const auto priority = priority_name == "slack"           ? PRIO_SLACK
-                        : priority_name == "slack_release" ? PRIO_SLACK_RELEASE
-                                                           : PRIO_DIST;
+  const auto priority = priority_name == "slack"        ? PRIO_SLACK
+                        : priority_name == "slack_pibt" ? PRIO_SLACK_PIBT
+                                                        : PRIO_DIST;
   const auto stn_name = program.get<std::string>("stn");
   const auto private_depot = program.get<bool>("wp_private_depot");
   auto ins =

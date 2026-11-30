@@ -147,7 +147,8 @@ TEST(Waypoints, random_instances)
           for (auto [reset, prio] :
                {std::pair(WP_RESET_FINAL, PRIO_DIST),
                 std::pair(WP_RESET_EACH, PRIO_DIST),
-                std::pair(WP_RESET_EACH, PRIO_SLACK)}) {  // slack: no reset
+                std::pair(WP_RESET_EACH, PRIO_SLACK),  // slack: no reset
+                std::pair(WP_RESET_EACH, PRIO_SLACK_PIBT)}) {
             auto MT = std::mt19937(seed);
             const auto ins = Instance(map, &MT, N, m, depot);
             ASSERT_TRUE(ins.is_valid());

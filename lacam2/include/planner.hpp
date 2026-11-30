@@ -25,9 +25,10 @@ std::ostream& operator<<(std::ostream& os, const PriorityReset reset);
 enum PriorityMode {
   PRIO_DIST,  // distance to go, elevated by one per step (PIBT)
   PRIO_SLACK,  // slack w.r.t. the deadlines from a target makespan, see HNode
-  // as PRIO_SLACK, the earliest arrival also waits for the release of the
-  // next event (window lo), when known
-  PRIO_SLACK_RELEASE
+  // PIBT elevation as PRIO_DIST, the value at the root and at each reached
+  // waypoint from the slack instead of the distance, see HNode; without
+  // waypoints and STN, the same order as PRIO_DIST
+  PRIO_SLACK_PIBT
 };
 std::ostream& operator<<(std::ostream& os, const PriorityMode mode);
 
@@ -81,17 +82,24 @@ struct HNode {
   std::vector<uint> order;
   std::queue<LNodePtr> search_tree;
 
-  // deadlines (waypoint_deadlines) != nullptr: slack-based order, agents by
-  // increasing slack(i) = dl[i][K[i]] - (t + dist(C[i], next waypoint)),
-  // ties by the order of the parent, agents done last; reset is ignored.
-  // With release, the distance is max(distance, event_release) unless a
-  // predecessor of another agent has not fired (release unknown).
-  // Otherwise distance-based PIBT priorities.
+  // deadlines (waypoint_deadlines) != nullptr and !elevate: slack-based
+  // order, agents by increasing slack(i) = dl[i][K[i]] - (t + dist(C[i],
+  // next waypoint)), ties by the order of the parent, agents done last;
+  // reset is ignored.
+  // Otherwise PIBT priorities: a base value at the root, +1 per step, the
+  // fractional part when done or at a reached waypoint (reset). The base is
+  // the distance to go along the sequence divided by N; with deadlines and
+  // elevate (slack_pibt) it is (T* - dl[i][K[i]] + dist(C[i], next
+  // waypoint)) / N, i.e., (T* - slack) / N at t = 0, and it is recomputed at
+  // each reached waypoint instead of keeping the fractional part (done:
+  // fractional part), also when the agent has to wait there; the 'early'
+  // rule as dist from the next step on. Without STN, T* - dl[i][k]
+  // is the remaining travel along the sequence: the root is the same as dist.
   HNode(const Config& _C, const std::vector<uint>& _K, const Windows& _W,
         const Instance* ins, DistTable& D, HNode* _parent, const uint _g,
         const uint _h, const PriorityReset reset = WP_RESET_EACH,
         const std::vector<std::vector<int> >* deadlines = nullptr,
-        const bool release = false);
+        const bool elevate = false);
   ~HNode();
 };
 using HNodes = std::vector<HNode*>;

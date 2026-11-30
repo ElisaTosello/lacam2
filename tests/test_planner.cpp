@@ -61,3 +61,44 @@ TEST(planner, memory_limit)
   ASSERT_NE(info2.find("stopped=time\n"), std::string::npos);
   ASSERT_TRUE(is_feasible_solution(ins, sol2));
 }
+
+// slack_pibt without STN: the root priorities are those of dist (T* - dl is
+// the remaining travel); it differs only at the reached waypoints, i.e., not
+// without waypoints, nor with them when the priority is reset only at the end
+TEST(planner, slack_pibt_reduces_to_dist)
+{
+  const auto map = "./assets/random-32-32-10.map";
+  auto same = [](const Solution& a, const Solution& b) {
+    if (a.size() != b.size()) return false;
+    for (size_t t = 0; t < a.size(); ++t)
+      if (!is_same_config(a[t], b[t])) return false;
+    return true;
+  };
+  for (uint seed = 0; seed < 3; ++seed) {
+    for (uint N : {50, 200}) {
+      const auto ins =
+          Instance("./assets/random-32-32-10-random-1.scen", map, N);
+      Solution sol[2];
+      for (int p = 0; p < 2; ++p) {
+        auto MT = std::mt19937(seed);
+        auto info = std::string();
+        sol[p] = solve(ins, info, 0, nullptr, &MT, OBJ_NONE, 0.001,
+                       WP_RESET_EACH, p == 0 ? PRIO_DIST : PRIO_SLACK_PIBT);
+      }
+      ASSERT_TRUE(is_feasible_solution(ins, sol[1]));
+      ASSERT_TRUE(same(sol[0], sol[1])) << "seed=" << seed << " N=" << N;
+    }
+
+    auto MT_ins = std::mt19937(seed);
+    const auto ins = Instance(map, &MT_ins, 30, 4, true);
+    Solution sol[2];
+    for (int p = 0; p < 2; ++p) {
+      auto MT = std::mt19937(seed);
+      auto info = std::string();
+      sol[p] = solve(ins, info, 0, nullptr, &MT, OBJ_NONE, 0.001,
+                     WP_RESET_FINAL, p == 0 ? PRIO_DIST : PRIO_SLACK_PIBT);
+    }
+    ASSERT_TRUE(is_feasible_solution(ins, sol[1]));
+    ASSERT_TRUE(same(sol[0], sol[1])) << "seed=" << seed << " waypoints";
+  }
+}
