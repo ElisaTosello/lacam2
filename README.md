@@ -82,6 +82,8 @@ Random instances with `M` waypoints per agent (`--wp_depot` adds the return to t
 
 Options:
 - `--wp_priority_reset each|final` (default `each`): the PIBT priority is reset at every reached waypoint, or only when the whole sequence is completed.
+- `--priority dist|slack|slack_pibt` (default `slack_pibt`): how the PIBT order of the agents is set, see `planner.hpp`; without waypoints and STN, `dist` and `slack_pibt` are the same.
+- `--h_value naive|agent|joint` (default `joint`): lower bound on the remaining cost used with `--objective 1|2`: the distance along the waypoints, each agent alone with its own waits, or all the agents together, also waiting for each other; the same without STN.
 - `--objective 1|2`: makespan or sum-of-loss (as in LaCAM* but for the whole sequence).
 
 The output file has an additional `waypoints=` line, `(x,y);(x,y)|...` per agent.
@@ -108,6 +110,9 @@ constraints 3
 - Supported: lower bounds between events, absolute windows. 
 - The search state is `(Q, K, W)`, where `W` holds the windows of the pending events relative to the current time step.
 - The output file has an additional `events=` line, the time each waypoint is registered, `t;t;...|...` per agent.
+- 'Early' rule: an agent that would reach its next waypoint before it can register it keeps its PIBT priority (no +1), so it yields to the others; `--no_early` disables it.
+- States that differ only by waits that cannot bind are merged (`prune_windows`); `--no_prune_windows` disables it.
+- `--deadline_check none|agent|joint` (default `agent`): with absolute deadlines, a new state is discarded if some deadline cannot be met, by each agent alone or also waiting for the others; with `none`, only when a deadline is missed.
 - `soc_lb_stn` and `makespan_lb_stn` in the output file are lower bounds that include the waits imposed by the STN (earliest firing time of every event, precedences between agents included), unlike `soc_lb` and `makespan_lb`; without STN they are equal.
 
 

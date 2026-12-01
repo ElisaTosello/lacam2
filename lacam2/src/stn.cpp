@@ -433,6 +433,121 @@ std::vector<std::vector<int> > waypoint_deadlines(const Instance& ins,
   return dl;
 }
 
+// as in waypoint_deadlines, a safety bound on the number of rounds of the
+// fixed-point iterations
+static uint max_rounds(const Instance& ins)
+{
+  uint rounds = (ins.stn != nullptr ? ins.stn->E : 0) + 1;
+  for (uint i = 0; i < ins.N; ++i) rounds += ins.m(i);
+  return rounds;
+}
+
+EarliestTimes earliest_times(const Instance& ins, DistTable& D, const Config& C,
+                             const std::vector<uint>& K, const Windows& W)
+{
+  const auto S = ins.stn.get();  // nullptr: travel times only
+  const long long INF = TemporalNetwork::INF;
+  const uint E = S != nullptr ? S->E : 0;
+  auto event = [&](uint i, uint k) {
+    return (S != nullptr && k + 1 < ins.m(i)) ? S->event_of[i][k] : -1;
+  };
+  auto pending = [&](uint x) { return !executed(*S, K, x); };
+
+  // earliest firing time of each pending event, from its window, raised until
+  // a fixed point (see get_completion_lower_bounds), and earliest completion
+  thread_local std::vector<long long> est;
+  est.assign(E, 0);
+  for (auto& w : W) est[w.e] = w.lo;
+  auto res = EarliestTimes{0, std::vector<int>(ins.N, 0), false};
+  bool changed = true;
+  for (uint r = max_rounds(ins); changed && r-- > 0;) {
+    changed = false;
+    for (uint i = 0; i < ins.N; ++i) {
+      long long tau = 0;
+      auto pos = C[i];
+      for (uint k = K[i]; k < ins.m(i); ++k) {
+        tau += D.get_wp(i, k, pos);  // arrival at waypoint k
+        pos = ins.waypoints[i][k];
+        const int e = event(i, k);
+        if (e <= 0) continue;
+        // t_e >= t_x - D[e][x] for every pending event x
+        for (uint x = 1; x < E; ++x) {
+          if ((int)x != e && pending(x) && S->D[e][x] < INF)
+            tau = std::max(tau, est[x] - S->D[e][x]);
+        }
+        tau = std::max(tau, est[e]);
+        if (tau > est[e]) {
+          est[e] = tau;
+          changed = true;
+        }
+      }
+      res.completion[i] = (int)tau;
+    }
+  }
+  for (auto c : res.completion) res.T = std::max(res.T, c);
+  for (auto& w : W)
+    if (w.hi < TemporalNetwork::INF && est[w.e] > w.hi) res.dead = true;
+  return res;
+}
+
+NodeDeadlines node_deadlines(const Instance& ins, DistTable& D, const Config& C,
+                             const std::vector<uint>& K, const Windows& W,
+                             const EarliestTimes* fw)
+{
+  const auto S = ins.stn.get();  // nullptr: travel times only
+  const long long INF = TemporalNetwork::INF;
+  const uint E = S != nullptr ? S->E : 0;
+  auto event = [&](uint i, uint k) {
+    return (S != nullptr && k + 1 < ins.m(i)) ? S->event_of[i][k] : -1;
+  };
+  auto pending = [&](uint x) { return !executed(*S, K, x); };
+  const long long T = fw != nullptr ? fw->T : earliest_times(ins, D, C, K, W).T;
+  // deadlines of the pending events, relative to now
+  auto hi = std::vector<long long>(E, INF);
+  for (auto& w : W) hi[w.e] = w.hi;
+  const uint rounds = max_rounds(ins);
+
+  // backward from T: latest firing time of each pending event (see
+  // waypoint_deadlines), with the deadlines in W instead of those from the
+  // origin
+  auto lst = std::vector<long long>(E, INF);
+  for (uint x = 1; x < E; ++x)
+    if (pending(x)) lst[x] = std::min(T, hi[x]);
+  auto dl = std::vector<int>(ins.N, (int)T);
+  bool changed = true;
+  for (uint r = rounds; changed && r-- > 0;) {
+    changed = false;
+    // (a) travel times, backward along each remaining sequence
+    for (uint i = 0; i < ins.N; ++i) {
+      long long d = T;  // final waypoint
+      for (int k = (int)ins.m(i) - 2; k >= (int)K[i]; --k) {
+        d -= D.get_wp(i, k + 1, ins.waypoints[i][k]);
+        const int e = event(i, k);
+        if (e > 0) {
+          if (d < lst[e]) {
+            lst[e] = d;
+            changed = true;
+          }
+          d = lst[e];
+        }
+      }
+      dl[i] = (int)d;
+    }
+    // (b) STN, between pending events
+    for (uint a = 1; a < E; ++a) {
+      if (!pending(a)) continue;
+      for (uint b = 1; b < E; ++b) {
+        if (a == b || !pending(b) || S->D[a][b] >= INF) continue;
+        if (lst[a] + S->D[a][b] < lst[b]) {
+          lst[b] = lst[a] + S->D[a][b];
+          changed = true;
+        }
+      }
+    }
+  }
+  return {(int)T, dl};
+}
+
 void prune_windows(const Instance& ins, DistTable& D, const Config& C,
                    const std::vector<uint>& K, Windows& W)
 {

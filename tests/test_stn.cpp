@@ -1,3 +1,4 @@
+#include <functional>
 #include <lacam2.hpp>
 
 #include "gtest/gtest.h"
@@ -143,7 +144,8 @@ TEST(STN, completion_lower_bounds)
   ASSERT_EQ(get_info(info_s, "optimal"), "1");
   ASSERT_EQ(get_info(info_s, "priority"), "slack");
   ASSERT_EQ(get_info(info_s, "target_makespan"), "8");
-  ASSERT_EQ(get_info(info, "priority"), "");  // default output unchanged
+  ASSERT_EQ(get_info(info, "priority"), "dist");
+  ASSERT_EQ(get_info(info, "target_makespan"), "");  // only with slack
   auto info_p = std::string();
   const auto sol_p = solve(ins, info_p, 0, nullptr, nullptr, OBJ_MAKESPAN,
                            0.001, WP_RESET_EACH, PRIO_SLACK_PIBT);
@@ -244,21 +246,24 @@ TEST(STN, slack_priorities)
       {config({xy(3, 0), xy(7, 7), xy(0, 6)}), {0, DONE, 2}, {0, 2, 1}},
   });
   // slack_pibt, same steps: (T* - slack) / N at the root and at each reached
-  // waypoint, +1 per step unless early (as dist), fractional part when done;
+  // waypoint, i.e., (T* - dl + t + dist) / N with the slack of the table
+  // above, +1 per step unless early (as dist), fractional part when done;
   // decreasing priority (order not checked on ties: unstable sort, as dist)
   const auto pibt =
       std::vector<std::pair<std::vector<float>, std::vector<uint> > >({
-          // (8 - 5 + 3) / 3, (8 - 2 + 2) / 3, (8 - 7 + 1) / 3
+          // (8 - 5 + 0 + 3) / 3, (8 - 2 + 0 + 2) / 3, (8 - 7 + 0 + 1) / 3
           {{6.f / 3, 8.f / 3, 2.f / 3}, {1, 0, 2}},
           // agents 0 and 2 early: predecessor not fired, release unknown
           {{6.f / 3, 8.f / 3 + 1, 2.f / 3}, {1, 0, 2}},
-          // agent 1 registers: (8 - 8 + 2) / 3; agent 0 early, release in 3
-          {{6.f / 3, 2.f / 3, 2.f / 3}, {}},
-          {{6.f / 3, 2.f / 3 + 1, 2.f / 3}, {0, 1, 2}},
+          // agent 1 registers: (8 - 8 + 2 + 2) / 3, slack 4; agent 0 early,
+          // release in 3
+          {{6.f / 3, 4.f / 3, 2.f / 3}, {0, 1, 2}},
+          {{6.f / 3, 4.f / 3 + 1, 2.f / 3}, {1, 0, 2}},
           // agent 1 done: fractional part
-          {{6.f / 3, 2.f / 3, 2.f / 3}, {}},
-          // agents 0 and 2 register: (8 - 8 + 3) / 3, (8 - 8 + 1) / 3
-          {{3.f / 3, 2.f / 3, 1.f / 3}, {0, 1, 2}},
+          {{6.f / 3, 1.f / 3, 2.f / 3}, {0, 2, 1}},
+          // agents 0 and 2 register: (8 - 8 + 5 + 3) / 3, slack 0, and
+          // (8 - 8 + 5 + 1) / 3, slack 2
+          {{8.f / 3, 1.f / 3, 6.f / 3}, {0, 2, 1}},
       });
 
   for (const bool elevate : {false, true}) {  // slack, slack_pibt
@@ -444,6 +449,548 @@ TEST(STN, random_chain)
       ASSERT_TRUE(is_feasible_solution(ins, sol_m, 1));
       auto D = DistTable(ins);
       ASSERT_GE(get_makespan(sol_m), get_makespan_lower_bound(ins, D));
+    }
+  }
+}
+
+// random instance with a chain of precedences, as in random_chain; with
+// abs_deadline > 0, the first waypoint of every agent has to be registered by
+// that time
+static Instance make_random_chain(uint seed, int abs_deadline = 0)
+{
+  auto MT = std::mt19937(seed);
+  const uint N = 10, m = 3;
+  auto ins = Instance("./assets/random-32-32-10.map", &MT, N, m, true);
+  // event (i, k): timepoint 1 + i * m + k
+  auto text = "timepoints " + std::to_string(N * m) + "\n";
+  for (uint i = 0; i < N; ++i)
+    for (uint k = 0; k < m; ++k)
+      text += std::to_string(i) + " " + std::to_string(k) + "\n";
+  auto cons = std::vector<std::string>();
+  for (uint i = 0; i < N; ++i) {
+    const auto e0 = 1 + i * m;
+    cons.push_back(std::to_string(e0) + " " + std::to_string(e0 + 1) + " 4 -");
+    if (i + 1 < N)
+      cons.push_back(std::to_string(e0) + " " + std::to_string(e0 + m) +
+                     " 2 -");
+    if (abs_deadline > 0)
+      cons.push_back("0 " + std::to_string(e0) + " - " +
+                     std::to_string(abs_deadline));
+  }
+  text += "constraints " + std::to_string(cons.size()) + "\n";
+  for (auto& c : cons) text += c + "\n";
+  ins.stn = make_stn(ins, text);
+  return ins;
+}
+
+// without absolute deadlines, T - dl from the node is T* - dl of the
+// deadlines computed once, in every state along a solution: slack_pibt can
+// skip the recomputation
+TEST(STN, node_deadlines_without_absolute)
+{
+  for (uint seed = 0; seed < 3; ++seed) {
+    for (const bool with_stn : {true, false}) {
+      auto ins = make_random_chain(seed);
+      ASSERT_TRUE(ins.stn->valid) << ins.stn->error;
+      ASSERT_FALSE(ins.stn->has_deadline);
+      if (!with_stn) ins.stn = nullptr;
+      auto D = DistTable(ins);
+      int T_star = 0;
+      for (auto c : get_completion_lower_bounds(ins, D))
+        T_star = std::max(T_star, c);
+      const auto dl = waypoint_deadlines(ins, D, T_star);
+
+      auto MT = std::mt19937(seed);
+      auto info = std::string();
+      const auto sol = solve(ins, info, 0, nullptr, &MT, OBJ_NONE, 0.001,
+                             WP_RESET_EACH, PRIO_SLACK_PIBT);
+      ASSERT_TRUE(is_feasible_solution(ins, sol, 1));
+
+      auto K = std::vector<uint>();
+      auto W = Windows();
+      ASSERT_TRUE(initial_state(ins, K, W));
+      for (size_t t = 0; t < sol.size(); ++t) {
+        if (t > 0) {
+          ASSERT_TRUE(advance_state(ins, sol[t], K, W));
+        }
+        prune_windows(ins, D, sol[t], K, W);  // as in the planner
+        const auto nd = node_deadlines(ins, D, sol[t], K, W);
+        if (t == 0) {
+          ASSERT_EQ(nd.T, T_star);
+        }
+        for (uint i = 0; i < ins.N; ++i) {
+          ASSERT_EQ(nd.T - nd.dl[i], T_star - dl[i][K[i]])
+              << "seed=" << seed << " stn=" << with_stn << " t=" << t
+              << " i=" << i;
+          // without STN: the remaining travel after the next waypoint
+          if (!with_stn) {
+            ASSERT_EQ(nd.T - nd.dl[i], (int)D.rem[i][K[i]]);
+          }
+        }
+      }
+    }
+  }
+}
+
+// with an absolute deadline: agent 1 slips one step, the makespan estimated
+// from the node grows, the absolute deadline of agent 0 does not move, so
+// agent 0 gets a higher priority than with the deadlines computed once
+TEST(STN, node_deadlines_absolute)
+{
+  // agent 0: (0,0) -> P (1,0) -> WA (3,0) -> (3,1); WA by time 6
+  // agent 1: (7,7) -> (7,0)
+  auto ins = make_ins({xy(0, 0), xy(7, 7)},
+                      {{xy(1, 0), xy(3, 0), xy(3, 1)}, {xy(7, 0)}});
+  ins.stn = make_stn(ins, "timepoints 1\n0 1\nconstraints 1\n0 1 - 6\n");
+  ASSERT_TRUE(ins.stn->valid) << ins.stn->error;
+  ASSERT_TRUE(ins.stn->has_deadline);
+  auto D = DistTable(ins);
+  // T* = max(1 + 2 + 1, 7); WA by min(7 - 1, 6), P by 6 - 2
+  ASSERT_EQ(get_completion_lower_bounds(ins, D), std::vector<int>({4, 7}));
+  const auto dl = waypoint_deadlines(ins, D, 7);
+  ASSERT_EQ(dl, std::vector<std::vector<int> >({{4, 6, 7}, {7}}));
+
+  // root: the same as the deadlines computed once
+  auto K = std::vector<uint>();
+  auto W = Windows();
+  ASSERT_TRUE(initial_state(ins, K, W));
+  prune_windows(ins, D, ins.starts, K, W);
+  auto nd = node_deadlines(ins, D, ins.starts, K, W);
+  ASSERT_EQ(nd.T, 7);
+  ASSERT_EQ(nd.dl, std::vector<int>({4, 7}));
+  const auto H0 = std::make_unique<HNode>(ins.starts, K, W, &ins, D, nullptr, 0,
+                                          0, WP_RESET_EACH, &dl, true);
+  // (T - dl + t + dist) / N: (7 - 4 + 0 + 1) / 2, (7 - 7 + 0 + 7) / 2
+  ASSERT_NEAR(H0->priorities[0], 4.f / 2, 1e-5);
+  ASSERT_NEAR(H0->priorities[1], 7.f / 2, 1e-5);
+
+  // t = 1: agent 0 registers P, agent 1 stays (it slips by one)
+  const auto C1 = Config({ins.G.U[xy(1, 0)], ins.G.U[xy(7, 7)]});
+  ASSERT_TRUE(advance_state(ins, C1, K, W));
+  prune_windows(ins, D, C1, K, W);
+  ASSERT_EQ(K, std::vector<uint>({1, 0}));
+  nd = node_deadlines(ins, D, C1, K, W);
+  // relative to t = 1: agent 1 needs 7 more steps; WA by 6 - 1 = 5 < 7 - 1
+  ASSERT_EQ(nd.T, 7);
+  ASSERT_EQ(nd.dl, std::vector<int>({5, 7}));
+  const auto H1 = std::make_unique<HNode>(C1, K, W, &ins, D, H0.get(), 1, 0,
+                                          WP_RESET_EACH, &dl, true);
+  // agent 0: (7 - 5 + 1 + 2) / 2; with the deadline computed once it would
+  // be (7 - 6 + 1 + 2) / 2. Agent 1: +1
+  ASSERT_NEAR(H1->priorities[0], 5.f / 2, 1e-5);
+  ASSERT_NEAR(H1->priorities[1], 7.f / 2 + 1, 1e-5);
+}
+
+// slack_pibt with absolute deadlines (recomputation in the planner): valid
+// solutions, as with the other priorities
+TEST(STN, slack_pibt_absolute_deadlines)
+{
+  for (uint seed = 0; seed < 3; ++seed) {
+    auto ins0 = make_random_chain(seed);
+    auto D0 = DistTable(ins0);
+    int T_star = 0;
+    for (auto c : get_completion_lower_bounds(ins0, D0))
+      T_star = std::max(T_star, c);
+    // loose enough to be met, binding when the plan slips a lot
+    auto ins = make_random_chain(seed, 2 * T_star);
+    ASSERT_TRUE(ins.stn->valid) << ins.stn->error;
+    ASSERT_TRUE(ins.stn->has_deadline);
+    for (auto obj : {OBJ_NONE, OBJ_MAKESPAN}) {
+      auto MT = std::mt19937(seed);
+      auto info = std::string();
+      const auto deadline = Deadline(obj == OBJ_NONE ? 5000 : 1000);
+      const auto sol = solve(ins, info, 0, &deadline, &MT, obj, 0.001,
+                             WP_RESET_EACH, PRIO_SLACK_PIBT);
+      ASSERT_FALSE(sol.empty()) << "seed=" << seed << " obj=" << obj;
+      ASSERT_TRUE(is_feasible_solution(ins, sol, 1));
+    }
+  }
+}
+
+// dist, reset at a registered waypoint before 'early': drop on the machine,
+// then wait there for the pickup (5 steps later). At the drop the priority
+// goes back to the fractional part, then it stays (early) until the pickup
+TEST(STN, dist_reset_before_early)
+{
+  const auto X = xy(3, 0);
+  auto ins = make_ins({xy(0, 0), xy(7, 7)}, {{X, X, xy(0, 0)}, {xy(7, 6)}});
+  ins.stn = make_stn(ins, "timepoints 2\n0 0\n0 1\nconstraints 1\n1 2 5 -\n");
+  ASSERT_TRUE(ins.stn->valid) << ins.stn->error;
+  auto D = DistTable(ins);
+  auto U = [&](uint k) { return ins.G.U[k]; };
+  // agent 1 reaches its goal at t = 1 and stays
+  const auto configs = std::vector<Config>({
+      {U(xy(0, 0)), U(xy(7, 7))},
+      {U(xy(1, 0)), U(xy(7, 6))},
+      {U(xy(2, 0)), U(xy(7, 6))},
+      {U(xy(3, 0)), U(xy(7, 6))},  // agent 0 registers the drop
+      {U(xy(3, 0)), U(xy(7, 6))},
+  });
+  // agent 0: (3 + 0 + 3) / 2 at the root, +1 per step, at the drop the
+  // fractional part 0 (it used to stay at 3 + 2), then early: unchanged
+  const auto expected = std::vector<float>({3, 4, 5, 0, 0});
+
+  auto K = std::vector<uint>();
+  auto W = Windows();
+  ASSERT_TRUE(initial_state(ins, K, W));
+  auto nodes = std::vector<std::unique_ptr<HNode> >();
+  for (uint t = 0; t < configs.size(); ++t) {
+    if (t > 0) {
+      ASSERT_TRUE(advance_state(ins, configs[t], K, W));
+    }
+    prune_windows(ins, D, configs[t], K, W);  // as in the planner
+    HNode* parent = t > 0 ? nodes.back().get() : nullptr;
+    nodes.emplace_back(
+        new HNode(configs[t], K, W, &ins, D, parent, t, 0, WP_RESET_EACH));
+    ASSERT_NEAR(nodes.back()->priorities[0], expected[t], 1e-5) << "t=" << t;
+  }
+  ASSERT_EQ(K[0], 1u);  // drop registered, pickup pending
+}
+
+// --no_early: the same steps as dist_reset_before_early, the waiting agent
+// gains +1 per step; the planner still finds valid solutions
+TEST(STN, no_early)
+{
+  const auto X = xy(3, 0);
+  auto ins = make_ins({xy(0, 0), xy(7, 7)}, {{X, X, xy(0, 0)}, {xy(7, 6)}});
+  ins.stn = make_stn(ins, "timepoints 2\n0 0\n0 1\nconstraints 1\n1 2 5 -\n");
+  ASSERT_TRUE(ins.stn->valid) << ins.stn->error;
+  auto D = DistTable(ins);
+  auto U = [&](uint k) { return ins.G.U[k]; };
+  const auto configs = std::vector<Config>({
+      {U(xy(0, 0)), U(xy(7, 7))},
+      {U(xy(1, 0)), U(xy(7, 6))},
+      {U(xy(2, 0)), U(xy(7, 6))},
+      {U(xy(3, 0)), U(xy(7, 6))},  // agent 0 registers the drop
+      {U(xy(3, 0)), U(xy(7, 6))},
+      {U(xy(3, 0)), U(xy(7, 6))},
+  });
+  // agent 0: reset at the drop, then +1 per step although it waits
+  const auto expected_early = std::vector<float>({3, 4, 5, 0, 0, 0});
+  const auto expected_no_early = std::vector<float>({3, 4, 5, 0, 1, 2});
+  for (const bool early_rule : {true, false}) {
+    auto K = std::vector<uint>();
+    auto W = Windows();
+    ASSERT_TRUE(initial_state(ins, K, W));
+    auto nodes = std::vector<std::unique_ptr<HNode> >();
+    for (uint t = 0; t < configs.size(); ++t) {
+      if (t > 0) {
+        ASSERT_TRUE(advance_state(ins, configs[t], K, W));
+      }
+      prune_windows(ins, D, configs[t], K, W);
+      HNode* parent = t > 0 ? nodes.back().get() : nullptr;
+      nodes.emplace_back(new HNode(configs[t], K, W, &ins, D, parent, t, 0,
+                                   WP_RESET_EACH, nullptr, false, early_rule));
+      const auto& expected = early_rule ? expected_early : expected_no_early;
+      ASSERT_NEAR(nodes.back()->priorities[0], expected[t], 1e-5)
+          << "early=" << early_rule << " t=" << t;
+    }
+  }
+
+  // planner: valid solutions with every priority, 'early=' in the output
+  for (auto prio : {PRIO_DIST, PRIO_SLACK_PIBT}) {
+    for (auto reset : {WP_RESET_EACH, WP_RESET_FINAL}) {
+      for (const bool early_rule : {true, false}) {
+        auto info = std::string();
+        const auto sol = solve(ins, info, 0, nullptr, nullptr, OBJ_MAKESPAN,
+                               0.001, reset, prio, early_rule);
+        ASSERT_TRUE(is_feasible_solution(ins, sol, 1));
+        ASSERT_EQ(get_makespan(sol), 11);  // optimal, see wait_on_machine
+        ASSERT_EQ(get_info(info, "early"), early_rule ? "1" : "0");
+        ASSERT_EQ(get_info(info, "wp_priority_reset"),
+                  reset == WP_RESET_EACH ? "each" : "final");
+      }
+    }
+  }
+}
+
+// h-value with the waits for the events of the other agents: A reaches WA in
+// 10 steps then its goal in 4; B reaches WB in 1 then its goal in 6, and
+// registers WB at least 3 steps after A registers WA
+static Instance make_two_agents_ins()
+{
+  auto ins = make_ins({xy(0, 0), xy(2, 7)},
+                      {{xy(7, 3), xy(7, 7)}, {xy(1, 7), xy(1, 1)}});
+  ins.stn = make_stn(ins, "timepoints 2\n0 0\n1 0\nconstraints 1\n1 2 3 -\n");
+  return ins;
+}
+
+// old h-value: each agent alone (time_to_go)
+static uint h_alone(const Instance& ins, DistTable& D, const Objective obj,
+                    const Config& C, const std::vector<uint>& K,
+                    const Windows& W)
+{
+  uint cost = 0;
+  for (uint i = 0; i < ins.N; ++i) {
+    const auto c = time_to_go(ins, D, K, W, i, C[i]);
+    cost = obj == OBJ_MAKESPAN ? std::max(cost, c) : cost + c;
+  }
+  return cost;
+}
+
+TEST(STN, h_value_other_agents)
+{
+  auto ins = make_two_agents_ins();
+  ASSERT_TRUE(ins.stn->valid) << ins.stn->error;
+  auto D = DistTable(ins);
+  auto K = std::vector<uint>();
+  auto W = Windows();
+  ASSERT_TRUE(initial_state(ins, K, W));
+  prune_windows(ins, D, ins.starts, K, W);  // as in the planner
+
+  // A: 10 + 4; B: WB not before 10 + 3, then 6
+  const auto fw = earliest_times(ins, D, ins.starts, K, W);
+  ASSERT_EQ(fw.completion, std::vector<int>({14, 19}));
+  ASSERT_EQ(fw.T, 19);
+  auto P_m = Planner(&ins, nullptr, nullptr, 0, OBJ_MAKESPAN);
+  ASSERT_EQ(P_m.get_h_value(ins.starts, K, W), 19u);
+  ASSERT_EQ(P_m.get_h_value(ins.starts, K, W, &fw), 19u);
+  ASSERT_EQ(h_alone(ins, D, OBJ_MAKESPAN, ins.starts, K, W), 14u);  // before
+  auto P_s = Planner(&ins, nullptr, nullptr, 0, OBJ_SUM_OF_LOSS);
+  ASSERT_EQ(P_s.get_h_value(ins.starts, K, W), 14u + 19u);
+  ASSERT_EQ(h_alone(ins, D, OBJ_SUM_OF_LOSS, ins.starts, K, W), 14u + 7u);
+  auto P_n = Planner(&ins, nullptr, nullptr, 0, OBJ_NONE);
+  ASSERT_EQ(P_n.get_h_value(ins.starts, K, W), 0u);
+
+  // the bound is tight
+  auto info = std::string();
+  const auto sol = solve(ins, info, 0, nullptr, nullptr, OBJ_MAKESPAN);
+  ASSERT_TRUE(is_feasible_solution(ins, sol, 1));
+  ASSERT_EQ(get_makespan(sol), 19);
+  ASSERT_EQ(get_info(info, "optimal"), "1");
+}
+
+// in every state along the solutions found: the h-value is at least the one
+// of each agent alone, and at most the cost that remains along the solution
+// (it bounds every solution through that state)
+TEST(STN, h_value_lower_bound)
+{
+  // built one at a time: Instance owns its graph and cannot be copied
+  auto make = std::vector<std::function<Instance()> >(
+      {make_two_agents_ins, make_chain_ins});
+  for (uint seed = 0; seed < 3; ++seed) {
+    make.push_back([seed] { return make_random_chain(seed); });
+    make.push_back([seed] { return make_random_chain(seed, 200); });
+  }
+  for (size_t n = 0; n < make.size(); ++n) {
+    const auto ins = make[n]();
+    ASSERT_TRUE(ins.stn->valid) << ins.stn->error;
+    auto D = DistTable(ins);
+    for (auto obj : {OBJ_MAKESPAN, OBJ_SUM_OF_LOSS}) {
+      auto MT = std::mt19937(n);
+      auto info = std::string();
+      const auto deadline = Deadline(1000);
+      const auto sol = solve(ins, info, 0, &deadline, &MT, obj);
+      ASSERT_TRUE(is_feasible_solution(ins, sol, 1)) << "n=" << n;
+      auto planner = [&](HValue hv) {
+        return std::make_unique<Planner>(&ins, nullptr, nullptr, 0, obj, 0.001,
+                                         WP_RESET_EACH, PRIO_DIST, true, hv);
+      };
+      const auto P = planner(H_JOINT);
+      const auto P_agent = planner(H_AGENT);
+      const auto P_naive = planner(H_NAIVE);
+
+      // states along the solution, and the cost of each step
+      auto Ks = std::vector<std::vector<uint> >();
+      auto Ws = std::vector<Windows>();
+      auto step_cost = std::vector<uint>();
+      auto K = std::vector<uint>();
+      auto W = Windows();
+      ASSERT_TRUE(initial_state(ins, K, W));
+      for (size_t t = 0; t < sol.size(); ++t) {
+        if (t > 0) {
+          uint c = 0;
+          for (uint i = 0; i < ins.N; ++i) {
+            const auto g = ins.goals[i];
+            if (!ins.intermediates_done(K, i) || sol[t - 1][i] != g ||
+                sol[t][i] != g)
+              ++c;
+          }
+          step_cost.push_back(obj == OBJ_MAKESPAN ? 1 : c);
+          ASSERT_TRUE(advance_state(ins, sol[t], K, W));
+        }
+        prune_windows(ins, D, sol[t], K, W);  // as in the planner
+        Ks.push_back(K);
+        Ws.push_back(W);
+      }
+      uint remaining = 0;
+      for (int t = (int)sol.size() - 1; t >= 0; --t) {
+        if (t + 1 < (int)sol.size()) remaining += step_cost[t];
+        // naive <= agent <= joint <= remaining
+        const auto h = P->get_h_value(sol[t], Ks[t], Ws[t]);
+        const auto h_agent = P_agent->get_h_value(sol[t], Ks[t], Ws[t]);
+        const auto h_naive = P_naive->get_h_value(sol[t], Ks[t], Ws[t]);
+        ASSERT_LE(h, remaining) << "n=" << n << " obj=" << obj << " t=" << t;
+        ASSERT_EQ(h_agent, h_alone(ins, D, obj, sol[t], Ks[t], Ws[t]));
+        ASSERT_GE(h, h_agent) << "n=" << n << " obj=" << obj << " t=" << t;
+        ASSERT_GE(h_agent, h_naive)
+            << "n=" << n << " obj=" << obj << " t=" << t;
+      }
+    }
+  }
+}
+
+// --h_value: the three lower bounds, and the same optimum with each
+TEST(STN, h_value_variants)
+{
+  // value at the start: {naive, agent, joint} for makespan and sum of loss
+  struct Case {
+    std::function<Instance()> make;
+    std::vector<uint> makespan, sum_of_loss;
+    int optimum;  // makespan
+  };
+  const auto X = xy(3, 0);
+  const auto cases = std::vector<Case>({
+      // drop and pickup 5 apart: its own wait, 3 + 0 + 3 without it
+      {[X] {
+         auto ins = make_ins({xy(0, 0)}, {{X, X, xy(0, 0)}});
+         ins.stn =
+             make_stn(ins, "timepoints 2\n0 0\n0 1\nconstraints 1\n1 2 5 -\n");
+         return ins;
+       },
+       {6, 11, 11},
+       {6, 11, 11},
+       11},
+      // B waits for A: only joint sees it
+      {make_two_agents_ins, {14, 14, 19}, {21, 21, 33}, 19},
+  });
+  for (size_t n = 0; n < cases.size(); ++n) {
+    const auto ins = cases[n].make();
+    ASSERT_TRUE(ins.stn->valid) << ins.stn->error;
+    auto D = DistTable(ins);
+    auto K = std::vector<uint>();
+    auto W = Windows();
+    ASSERT_TRUE(initial_state(ins, K, W));
+    prune_windows(ins, D, ins.starts, K, W);
+    for (auto obj : {OBJ_MAKESPAN, OBJ_SUM_OF_LOSS}) {
+      const auto& expected =
+          obj == OBJ_MAKESPAN ? cases[n].makespan : cases[n].sum_of_loss;
+      for (auto hv : {H_NAIVE, H_AGENT, H_JOINT}) {
+        auto P = Planner(&ins, nullptr, nullptr, 0, obj, 0.001, WP_RESET_EACH,
+                         PRIO_DIST, true, hv);
+        ASSERT_EQ(P.get_h_value(ins.starts, K, W), expected[hv])
+            << "n=" << n << " obj=" << obj << " h=" << hv;
+      }
+    }
+    // all lower bounds: the same optimum; 'h_value=' in the output
+    for (auto hv : {H_NAIVE, H_AGENT, H_JOINT}) {
+      auto info = std::string();
+      const auto sol = solve(ins, info, 0, nullptr, nullptr, OBJ_MAKESPAN,
+                             0.001, WP_RESET_EACH, PRIO_SLACK_PIBT, true, hv);
+      ASSERT_TRUE(is_feasible_solution(ins, sol, 1));
+      ASSERT_EQ(get_makespan(sol), cases[n].optimum) << "n=" << n;
+      ASSERT_EQ(get_info(info, "optimal"), "1");
+      std::ostringstream name;
+      name << hv;
+      ASSERT_EQ(get_info(info, "h_value"), name.str());
+    }
+  }
+}
+
+// A reaches WA in 10 steps; B reaches WB1 in 1, then WB2 in 6 more, and
+// registers WB1 at least 1 step after A registers WA, WB2 by time 'dl'.
+// The STN alone propagates the deadline to WA (by dl - 1) and to WB1, but not
+// B's travel between WB1 and WB2: each agent alone can meet its deadlines,
+// together B registers WB2 at 10 + 1 + 6 = 17 at the earliest
+static Instance make_deadline_ins(int dl)
+{
+  auto ins = make_ins({xy(0, 0), xy(2, 7)},
+                      {{xy(7, 3), xy(7, 7)}, {xy(1, 7), xy(1, 1), xy(2, 1)}});
+  ins.stn = make_stn(ins,
+                     "timepoints 3\n0 0\n1 0\n1 1\nconstraints 2\n"
+                     "1 2 1 -\n0 3 - " +
+                         std::to_string(dl) + "\n");
+  return ins;
+}
+
+TEST(STN, deadline_check)
+{
+  auto planner = [](const Instance& ins, DeadlineCheck dc) {
+    return std::make_unique<Planner>(&ins, nullptr, nullptr, 0, OBJ_NONE, 0.001,
+                                     WP_RESET_EACH, PRIO_DIST, true, H_JOINT,
+                                     true, dc);
+  };
+
+  // deadline 14: no solution, only joint sees it at the start
+  {
+    const auto ins = make_deadline_ins(14);
+    ASSERT_TRUE(ins.stn->valid) << ins.stn->error;
+    ASSERT_TRUE(ins.stn->has_deadline);
+    auto D = DistTable(ins);
+    auto K = std::vector<uint>();
+    auto W = Windows();
+    ASSERT_TRUE(initial_state(ins, K, W));
+    prune_windows(ins, D, ins.starts, K, W);
+    ASSERT_TRUE(planner(ins, DL_NONE)->meets_deadlines(ins.starts, K, W));
+    ASSERT_TRUE(planner(ins, DL_AGENT)->meets_deadlines(ins.starts, K, W));
+    ASSERT_FALSE(planner(ins, DL_JOINT)->meets_deadlines(ins.starts, K, W));
+    ASSERT_TRUE(earliest_times(ins, D, ins.starts, K, W).dead);
+
+    for (auto dc : {DL_AGENT, DL_JOINT}) {
+      auto info = std::string();
+      const auto sol = solve(ins, info, 0, nullptr, nullptr, OBJ_NONE, 0.001,
+                             WP_RESET_EACH, PRIO_DIST, true, H_JOINT, true, dc);
+      ASSERT_TRUE(sol.empty());
+      ASSERT_EQ(get_info(info, "stopped"), "complete");  // proven
+      if (dc == DL_JOINT) {
+        ASSERT_EQ(get_info(info, "loop_cnt"), "0");  // at the start
+      }
+    }
+  }
+
+  // deadline 17: met exactly; the same optimum with every check, and every
+  // state along it passes the joint check (it never discards a state with a
+  // solution)
+  {
+    const auto ins = make_deadline_ins(17);
+    ASSERT_TRUE(ins.stn->valid) << ins.stn->error;
+    auto D = DistTable(ins);
+    for (auto dc : {DL_NONE, DL_AGENT, DL_JOINT}) {
+      auto info = std::string();
+      const auto sol =
+          solve(ins, info, 0, nullptr, nullptr, OBJ_MAKESPAN, 0.001,
+                WP_RESET_EACH, PRIO_SLACK_PIBT, true, H_JOINT, true, dc);
+      ASSERT_TRUE(is_feasible_solution(ins, sol, 1));
+      ASSERT_EQ(get_makespan(sol), 18);  // B: 17 + 1
+      ASSERT_EQ(get_info(info, "optimal"), "1");
+      std::ostringstream name;
+      name << dc;
+      ASSERT_EQ(get_info(info, "deadline_check"), name.str());
+
+      const auto P = planner(ins, DL_JOINT);
+      auto K = std::vector<uint>();
+      auto W = Windows();
+      ASSERT_TRUE(initial_state(ins, K, W));
+      for (size_t t = 0; t < sol.size(); ++t) {
+        if (t > 0) {
+          ASSERT_TRUE(advance_state(ins, sol[t], K, W));
+        }
+        prune_windows(ins, D, sol[t], K, W);
+        ASSERT_TRUE(P->meets_deadlines(sol[t], K, W)) << "t=" << t;
+      }
+    }
+  }
+}
+
+// --no_prune_windows: the same optimum, 'prune_windows=' in the output
+TEST(STN, no_prune_windows)
+{
+  auto make = std::vector<std::function<Instance()> >(
+      {make_chain_ins, make_two_agents_ins,
+       [] { return make_deadline_ins(17); }});
+  const auto optimum = std::vector<int>({8, 19, 18});
+  for (size_t n = 0; n < make.size(); ++n) {
+    const auto ins = make[n]();
+    ASSERT_TRUE(ins.stn->valid) << ins.stn->error;
+    for (const bool prune : {true, false}) {
+      auto info = std::string();
+      const auto sol =
+          solve(ins, info, 0, nullptr, nullptr, OBJ_MAKESPAN, 0.001,
+                WP_RESET_EACH, PRIO_SLACK_PIBT, true, H_JOINT, prune);
+      ASSERT_TRUE(is_feasible_solution(ins, sol, 1));
+      ASSERT_EQ(get_makespan(sol), optimum[n]) << "n=" << n;
+      ASSERT_EQ(get_info(info, "optimal"), "1");
+      ASSERT_EQ(get_info(info, "prune_windows"), prune ? "1" : "0");
     }
   }
 }

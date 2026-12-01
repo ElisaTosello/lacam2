@@ -32,12 +32,11 @@ HNode* Explored::find(const Config& C, const std::vector<uint>& K,
 uint HNode::HNODE_CNT = 0;
 
 // for high-level
-HNode::HNode(const Config& _C, const std::vector<uint>& _K,
-             const Windows& _W, const Instance* ins, DistTable& D,
-             HNode* _parent, const uint _g, const uint _h,
-             const PriorityReset reset,
+HNode::HNode(const Config& _C, const std::vector<uint>& _K, const Windows& _W,
+             const Instance* ins, DistTable& D, HNode* _parent, const uint _g,
+             const uint _h, const PriorityReset reset,
              const std::vector<std::vector<int> >* deadlines,
-             const bool elevate)
+             const bool elevate, const bool early_rule, const EarliestTimes* fw)
     : C(_C),
       K(_K),
       W(_W),
@@ -47,6 +46,7 @@ HNode::HNode(const Config& _C, const std::vector<uint>& _K,
       g(_g),
       h(_h),
       f(g + h),
+      h_ready(true),
       priorities(C.size()),
       order(C.size(), 0),
       search_tree(std::queue<LNodePtr>())
@@ -82,14 +82,29 @@ HNode::HNode(const Config& _C, const std::vector<uint>& _K,
   }
 
   // base value of the PIBT priorities: distance to go along the sequence;
-  // slack_pibt: T* - dl[i][K[i]] + distance to the next waypoint, i.e., T* -
-  // slack at t = 0 (T* = dl[i][m_i - 1]), the same without STN (T* - dl is
-  // the remaining travel); non-negative since dl <= T*
+  // slack_pibt: T - slack, with slack = dl - (t + distance to the next
+  // waypoint). With absolute deadlines in the STN, T and dl are recomputed
+  // from this node (node_deadlines), at most once per node: when the plan
+  // slips, the deadlines derived from T move with it, the absolute ones do
+  // not. Otherwise the recomputation gives the same T - dl, and T* and the
+  // deadlines computed once (waypoint_deadlines) are used. At the root, the
+  // same as dist without STN (T* - dl is the remaining travel).
   const bool slack = deadlines != nullptr;
+  const bool recompute = slack && ins->stn != nullptr && ins->stn->has_deadline;
+  NodeDeadlines nd;
+  bool nd_ready = false;
   auto base = [&](uint i) {
     if (!slack) return (float)D.h(i, K[i], C[i]) / N;
-    const auto& dl = (*deadlines)[i];
-    return (float)(dl.back() - dl[K[i]] + (int)D.get_wp(i, K[i], C[i])) / N;
+    const int dist = D.get_wp(i, K[i], C[i]);
+    if (!recompute) {
+      const auto& dl = (*deadlines)[i];
+      return (float)(dl.back() - dl[K[i]] + (int)t + dist) / N;
+    }
+    if (!nd_ready) {
+      nd = node_deadlines(*ins, D, C, K, W, fw);
+      nd_ready = true;
+    }
+    return (float)(nd.T - nd.dl[i] + (int)t + dist) / N;
   };
 
   // set priorities
@@ -105,13 +120,15 @@ HNode::HNode(const Config& _C, const std::vector<uint>& _K,
       // with STN: an agent that would arrive too early does not gain
       // priority, it yields to the others
       const bool early =
-          ins->stn != nullptr && !done &&
+          early_rule && ins->stn != nullptr && !done &&
           event_release(*ins, K, W, i) > (int)D.get_wp(i, K[i], C[i]);
-      if (!done && reached_wp && slack) {
-        // slack_pibt, new waypoint: its own deadline sets the priority, also
-        // when the agent has to wait there ('early' applies from the next
-        // step on, otherwise the new deadline would be ignored)
-        priorities[i] = base(i);
+      if (!done && reached_wp) {
+        // new waypoint: reset, also when the agent has to wait there
+        // ('early' applies from the next step on). dist: fractional part, as
+        // when done; slack_pibt: the new deadline sets the priority
+        priorities[i] =
+            slack ? base(i)
+                  : parent->priorities[i] - (int)parent->priorities[i];
       } else if (early) {
         priorities[i] = parent->priorities[i];
       } else if (!done && !reached_wp) {
@@ -136,8 +153,9 @@ HNode::~HNode()
 Planner::Planner(const Instance* _ins, const Deadline* _deadline,
                  std::mt19937* _MT, const int _verbose,
                  const Objective _objective, const float _restart_rate,
-                 const PriorityReset _wp_reset,
-                 const PriorityMode _priority)
+                 const PriorityReset _wp_reset, const PriorityMode _priority,
+                 const bool _early_rule, const HValue _h_value,
+                 const bool _prune_windows, const DeadlineCheck _deadline_check)
     : ins(_ins),
       deadline(_deadline),
       MT(_MT),
@@ -146,6 +164,10 @@ Planner::Planner(const Instance* _ins, const Deadline* _deadline,
       RESTART_RATE(_restart_rate),
       WP_RESET(_wp_reset),
       PRIORITY(_priority),
+      EARLY(_early_rule),
+      H_VALUE(_h_value),
+      PRUNE_WINDOWS(_prune_windows),
+      DEADLINE_CHECK(_deadline_check),
       N(ins->N),
       V_size(ins->G.size()),
       D(DistTable(ins)),
@@ -191,15 +213,31 @@ Solution Planner::solve(std::string& additional_info)
   auto K_init = std::vector<uint>();
   auto W_init = Windows();
   bool init_alive = initial_state(*ins, K_init, W_init);
-  prune_windows(*ins, D, ins->starts, K_init, W_init);
-  init_alive = init_alive && meets_deadlines(ins->starts, K_init, W_init);
+  if (PRUNE_WINDOWS) prune_windows(*ins, D, ins->starts, K_init, W_init);
   // deadlines for the slack-based order, nullptr: distance-based
   const auto deadlines = PRIORITY != PRIO_DIST ? &wp_deadline : nullptr;
   const bool elevate = PRIORITY == PRIO_SLACK_PIBT;
-  auto H_init =
-      new HNode(ins->starts, K_init, W_init, ins, D, nullptr, 0,
-                get_h_value(ins->starts, K_init, W_init), WP_RESET, deadlines,
-                elevate);
+  // the h-value is used only after the first solution (pruning by f): until
+  // then it is not computed (see f_value), afterwards at the creation of
+  // each node.
+  // forward pass of a new state (earliest_times), computed once and shared by
+  // the deadline check, the h-value and the slack-based priorities, when the
+  // deadline check or the h-value needs it
+  const bool has_deadline = ins->stn != nullptr && ins->stn->has_deadline;
+  const bool fw_for_dl = has_deadline && DEADLINE_CHECK == DL_JOINT;
+  const bool fw_for_h =
+      objective != OBJ_NONE && ins->stn != nullptr && H_VALUE == H_JOINT;
+  auto fw = EarliestTimes();
+  const EarliestTimes* fw_ptr = nullptr;
+  if (fw_for_dl) {
+    fw = earliest_times(*ins, D, ins->starts, K_init, W_init);
+    fw_ptr = &fw;
+  }
+  init_alive =
+      init_alive && meets_deadlines(ins->starts, K_init, W_init, fw_ptr);
+  auto H_init = new HNode(ins->starts, K_init, W_init, ins, D, nullptr, 0, 0,
+                          WP_RESET, deadlines, elevate, EARLY, fw_ptr);
+  H_init->h_ready = false;
   if (init_alive) OPEN.push(H_init);  // otherwise, no solution
   EXPLORED.insert(H_init, hash_state(H_init->C, H_init->K, H_init->W));
 
@@ -223,7 +261,7 @@ Solution Planner::solve(std::string& additional_info)
     }
 
     // check lower bounds
-    if (H_goal != nullptr && H->f >= H_goal->f) {
+    if (H_goal != nullptr && f_value(H) >= f_value(H_goal)) {
       OPEN.pop();
       continue;
     }
@@ -252,8 +290,8 @@ Solution Planner::solve(std::string& additional_info)
     K_new = H->K;
     W_new = H->W;
     if (!advance_state(*ins, C_new, K_new, W_new)) continue;  // missed deadline
-    prune_windows(*ins, D, C_new, K_new, W_new);  // merge equivalent states
-    if (!meets_deadlines(C_new, K_new, W_new)) continue;
+    // merge equivalent states
+    if (PRUNE_WINDOWS) prune_windows(*ins, D, C_new, K_new, W_new);
 
     // check explored list
     const auto hash_new = hash_state(C_new, K_new, W_new);
@@ -265,14 +303,27 @@ Solution Planner::solve(std::string& additional_info)
       auto H_insert = (MT != nullptr && get_random_float(MT) >= RESTART_RATE)
                           ? H_found
                           : H_init;
-      if (H_goal == nullptr || H_insert->f < H_goal->f) OPEN.push(H_insert);
+      if (H_goal == nullptr || f_value(H_insert) < f_value(H_goal))
+        OPEN.push(H_insert);
     } else {
+      // new state: it can still meet the deadlines? (an explored one passed
+      // this check when it was inserted, the same state the same result)
+      const bool h_now = H_goal != nullptr;  // h-value needed from now on
+      fw_ptr = nullptr;
+      if (fw_for_dl || (fw_for_h && h_now)) {
+        fw = earliest_times(*ins, D, C_new, K_new, W_new);
+        fw_ptr = &fw;
+      }
+      if (!meets_deadlines(C_new, K_new, W_new, fw_ptr)) continue;
       // insert new search node
       const auto H_new = new HNode(
           C_new, K_new, W_new, ins, D, H, H->g + get_edge_cost(H, C_new),
-          get_h_value(C_new, K_new, W_new), WP_RESET, deadlines, elevate);
+          h_now ? get_h_value(C_new, K_new, W_new, fw_ptr) : 0, WP_RESET,
+          deadlines, elevate, EARLY, fw_ptr);
+      H_new->h_ready = h_now;
       EXPLORED.insert(H_new, hash_new);
-      if (H_goal == nullptr || H_new->f < H_goal->f) OPEN.push(H_new);
+      if (H_goal == nullptr || f_value(H_new) < f_value(H_goal))
+        OPEN.push(H_new);
     }
   }
 
@@ -312,13 +363,19 @@ Solution Planner::solve(std::string& additional_info)
   additional_info +=
       "optimal=" + std::to_string(H_goal != nullptr && OPEN.empty()) + "\n";
   additional_info += "objective=" + std::to_string(objective) + "\n";
-  if (PRIORITY != PRIO_DIST) {  // default output unchanged
-    std::ostringstream prio;
-    prio << PRIORITY;
-    additional_info += "priority=" + prio.str() + "\n";
+  // configuration of the search, always written
+  std::ostringstream conf;
+  conf << "priority=" << PRIORITY << "\n"
+       << "wp_priority_reset=" << WP_RESET << "\n"
+       << "early=" << EARLY << "\n"
+       << "h_value=" << H_VALUE << "\n"
+       << "prune_windows=" << PRUNE_WINDOWS << "\n"
+       << "deadline_check=" << DEADLINE_CHECK << "\n";
+  additional_info += conf.str();
+  // computed only for the slack-based priorities
+  if (PRIORITY != PRIO_DIST)
     additional_info +=
         "target_makespan=" + std::to_string(target_makespan) + "\n";
-  }
   additional_info += "loop_cnt=" + std::to_string(loop_cnt) + "\n";
   additional_info += "num_node_gen=" + std::to_string(EXPLORED.size()) + "\n";
   additional_info += "anytime=" + anytime_log + "\n";
@@ -356,11 +413,12 @@ void Planner::rewrite(HNode* H_from, HNode* H_to, HNode* H_goal,
         if (n_to == H_goal)
           solver_info(1, "cost update: ", n_to->g, " -> ", g_val);
         n_to->g = g_val;
-        n_to->f = n_to->g + n_to->h;
+        if (n_to->h_ready) n_to->f = n_to->g + n_to->h;
         n_to->parent = n_from;
         if (n_to == H_goal) log_anytime(H_goal);
         Q.push(n_to);
-        if (H_goal != nullptr && n_to->f < H_goal->f) OPEN.push(n_to);
+        if (H_goal != nullptr && f_value(n_to) < f_value(H_goal))
+          OPEN.push(n_to);
       }
     }
   }
@@ -392,24 +450,53 @@ uint Planner::get_edge_cost(HNode* H_from, HNode* H_to)
   return get_edge_cost(H_from, H_to->C);
 }
 
-uint Planner::get_h_value(const Config& C, const std::vector<uint>& K,
-                          const Windows& W)
+uint Planner::f_value(HNode* H)
 {
-  // time_to_go is D.h without STN, plus the waits for the windows with STN
+  if (!H->h_ready) {
+    H->h = get_h_value(H->C, H->K, H->W);
+    H->f = H->g + H->h;
+    H->h_ready = true;
+  }
+  return H->f;
+}
+
+uint Planner::get_h_value(const Config& C, const std::vector<uint>& K,
+                          const Windows& W, const EarliestTimes* fw)
+{
+  if (objective == OBJ_NONE) return 0;
+  if (ins->stn != nullptr && H_VALUE == H_JOINT) {
+    // completion times from the forward pass over all the agents together,
+    // with the waits for the events of the other agents
+    auto local = EarliestTimes();
+    if (fw == nullptr) {
+      local = earliest_times(*ins, D, C, K, W);
+      fw = &local;
+    }
+    if (objective == OBJ_MAKESPAN) return fw->T;
+    uint cost = 0;
+    for (auto c : fw->completion) cost += c;
+    return cost;
+  }
+  // each agent alone: with its own waits (agent; without STN, time_to_go is
+  // D.h, the same as the forward pass) or only the distance (naive)
   uint cost = 0;
-  if (objective == OBJ_MAKESPAN) {
-    for (auto i = 0; i < N; ++i)
-      cost = std::max(cost, time_to_go(*ins, D, K, W, i, C[i]));
-  } else if (objective == OBJ_SUM_OF_LOSS) {
-    for (auto i = 0; i < N; ++i) cost += time_to_go(*ins, D, K, W, i, C[i]);
+  for (uint i = 0; i < N; ++i) {
+    const auto c = H_VALUE == H_NAIVE ? D.h(i, K[i], C[i])
+                                      : time_to_go(*ins, D, K, W, i, C[i]);
+    cost = objective == OBJ_MAKESPAN ? std::max(cost, c) : cost + c;
   }
   return cost;
 }
 
 bool Planner::meets_deadlines(const Config& C, const std::vector<uint>& K,
-                              const Windows& W)
+                              const Windows& W, const EarliestTimes* fw)
 {
   if (ins->stn == nullptr || !ins->stn->has_deadline) return true;
+  if (DEADLINE_CHECK == DL_NONE) return true;
+  if (DEADLINE_CHECK == DL_JOINT) {
+    if (fw != nullptr) return !fw->dead;
+    return !earliest_times(*ins, D, C, K, W).dead;
+  }
   for (uint i = 0; i < N; ++i)
     if (time_to_go(*ins, D, K, W, i, C[i]) >= (uint)TemporalNetwork::INF)
       return false;
@@ -671,6 +758,30 @@ std::ostream& operator<<(std::ostream& os, const PriorityMode mode)
     os << "slack";
   } else if (mode == PRIO_SLACK_PIBT) {
     os << "slack_pibt";
+  }
+  return os;
+}
+
+std::ostream& operator<<(std::ostream& os, const HValue h)
+{
+  if (h == H_NAIVE) {
+    os << "naive";
+  } else if (h == H_AGENT) {
+    os << "agent";
+  } else if (h == H_JOINT) {
+    os << "joint";
+  }
+  return os;
+}
+
+std::ostream& operator<<(std::ostream& os, const DeadlineCheck c)
+{
+  if (c == DL_NONE) {
+    os << "none";
+  } else if (c == DL_AGENT) {
+    os << "agent";
+  } else if (c == DL_JOINT) {
+    os << "joint";
   }
   return os;
 }

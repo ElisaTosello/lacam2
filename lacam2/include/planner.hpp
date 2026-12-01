@@ -32,6 +32,25 @@ enum PriorityMode {
 };
 std::ostream& operator<<(std::ostream& os, const PriorityMode mode);
 
+// h-value (lower bound on the remaining cost), see get_h_value; the three
+// are the same without STN
+enum HValue {
+  H_NAIVE,  // distance along the sequence, temporal constraints ignored
+  H_AGENT,  // each agent alone with its own waits (time_to_go)
+  H_JOINT   // all the agents together, also waiting for each other
+};
+std::ostream& operator<<(std::ostream& os, const HValue h);
+
+// check of the absolute deadlines on each new state, see meets_deadlines;
+// the search is complete with each, a missed deadline is always detected
+// when it happens (advance_state)
+enum DeadlineCheck {
+  DL_NONE,   // no lookahead
+  DL_AGENT,  // each agent alone with its own waits (time_to_go)
+  DL_JOINT   // all the agents together, also waiting for each other
+};
+std::ostream& operator<<(std::ostream& os, const DeadlineCheck c);
+
 // hash of a high-level search state: locations, waypoint progress and
 // time windows
 uint hash_state(const Config& C, const std::vector<uint>& K,
@@ -73,9 +92,10 @@ struct HNode {
   const uint t;  // time step when created, i.e., depth of the first parent
 
   // costs
-  uint g;        // g-value (might be updated)
-  const uint h;  // h-value
-  uint f;        // g + h (might be updated)
+  uint g;  // g-value (might be updated)
+  uint h;  // h-value, valid if h_ready (see Planner::f_value)
+  uint f;  // g + h (might be updated), valid if h_ready
+  bool h_ready;
 
   // for low-level search
   std::vector<float> priorities;
@@ -89,17 +109,23 @@ struct HNode {
   // Otherwise PIBT priorities: a base value at the root, +1 per step, the
   // fractional part when done or at a reached waypoint (reset). The base is
   // the distance to go along the sequence divided by N; with deadlines and
-  // elevate (slack_pibt) it is (T* - dl[i][K[i]] + dist(C[i], next
-  // waypoint)) / N, i.e., (T* - slack) / N at t = 0, and it is recomputed at
-  // each reached waypoint instead of keeping the fractional part (done:
-  // fractional part), also when the agent has to wait there; the 'early'
-  // rule as dist from the next step on. Without STN, T* - dl[i][k]
-  // is the remaining travel along the sequence: the root is the same as dist.
+  // elevate (slack_pibt) it is (T - slack) / N, slack = dl - (t + dist(C[i],
+  // next waypoint)), and it is recomputed at each reached waypoint instead of
+  // keeping the fractional part (done: fractional part), also when the agent
+  // has to wait there; the 'early' rule as dist from the next step on.
+  // fw: earliest_times of this state if already computed (for the h-value),
+  // reused by the recomputation of T; nullptr: computed when needed.
+  // early_rule: with STN, an agent that would reach its next waypoint before
+  // it can register it keeps its priority (no +1); false: always +1.
+  // T and dl: T* and dl[i][K[i]] of waypoint_deadlines; with absolute
+  // deadlines in the STN, recomputed from this node (node_deadlines). Without
+  // STN, T* - dl[i][k] is the remaining travel: the root is the same as dist.
   HNode(const Config& _C, const std::vector<uint>& _K, const Windows& _W,
         const Instance* ins, DistTable& D, HNode* _parent, const uint _g,
         const uint _h, const PriorityReset reset = WP_RESET_EACH,
         const std::vector<std::vector<int> >* deadlines = nullptr,
-        const bool elevate = false);
+        const bool elevate = false, const bool early_rule = true,
+        const EarliestTimes* fw = nullptr);
   ~HNode();
 };
 using HNodes = std::vector<HNode*>;
@@ -126,6 +152,10 @@ struct Planner {
   const float RESTART_RATE;  // random restart
   const PriorityReset WP_RESET;
   const PriorityMode PRIORITY;
+  const bool EARLY;  // 'early' rule of the PIBT priorities, see HNode
+  const HValue H_VALUE;
+  const bool PRUNE_WINDOWS;  // merge equivalent states, see prune_windows
+  const DeadlineCheck DEADLINE_CHECK;
 
   // solver utils
   const uint N;       // number of agents
@@ -157,7 +187,10 @@ struct Planner {
           const Objective _objective = OBJ_NONE,
           const float _restart_rate = 0.001,
           const PriorityReset _wp_reset = WP_RESET_EACH,
-          const PriorityMode _priority = PRIO_DIST);
+          const PriorityMode _priority = PRIO_DIST,
+          const bool _early_rule = true, const HValue _h_value = H_JOINT,
+          const bool _prune_windows = true,
+          const DeadlineCheck _deadline_check = DL_AGENT);
   ~Planner();
   Solution solve(std::string& additional_info);
   void expand_lowlevel_tree(HNode* H, const LNodePtr& L);
@@ -165,11 +198,22 @@ struct Planner {
                std::stack<HNode*>& OPEN);
   uint get_edge_cost(HNode* H_from, const Config& C2);
   uint get_edge_cost(HNode* H_from, HNode* H_to);
+  // f = g + h of H; the h-value is computed here the first time, it is not
+  // needed before the first solution (H->h_ready false until then)
+  uint f_value(HNode* H);
+  // lower bound on the remaining cost, 0 without objective: max (makespan)
+  // or sum (sum of loss) of the completion times of the agents, by H_VALUE:
+  // naive, the distance along the sequence; agent, time_to_go; joint, from
+  // earliest_times (fw: already computed, or nullptr), i.e., also with the
+  // waits for the events of the other agents. Without STN, all D.h.
   uint get_h_value(const Config& C, const std::vector<uint>& K,
-                   const Windows& W);
-  // with STN deadlines: every agent can still meet them (lookahead)
+                   const Windows& W, const EarliestTimes* fw = nullptr);
+  // with absolute deadlines in the STN, by DEADLINE_CHECK: every agent can
+  // still meet them, alone (agent) or also waiting for the others (joint,
+  // from earliest_times; fw: already computed, or nullptr); always true with
+  // none
   bool meets_deadlines(const Config& C, const std::vector<uint>& K,
-                       const Windows& W);
+                       const Windows& W, const EarliestTimes* fw = nullptr);
   bool is_goal(const Config& C, const std::vector<uint>& K) const;
   // agent i completed its sequence and stays at its final goal v
   inline bool is_done_at(uint i, Vertex* v) const

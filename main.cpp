@@ -41,12 +41,47 @@ int main(int argc, char* argv[])
           "arrival there) | slack_pibt (dist "
           "elevation, the value at the start and at each reached waypoint "
           "from the slack; dist without waypoints and STN)")
-      .default_value(std::string("dist"))
+      .default_value(std::string("slack_pibt"))
       .action([](const std::string& value) {
         if (value == "dist" || value == "slack" || value == "slack_pibt")
           return value;
         throw std::runtime_error("--priority: dist, slack or slack_pibt");
       });
+  program.add_argument("--h_value")
+      .help(
+          "lower bound on the remaining cost, used with an objective: naive "
+          "(distance along the waypoints) | agent (each agent alone, with its "
+          "own waits) | joint (also waiting for the other agents); the same "
+          "without STN")
+      .default_value(std::string("joint"))
+      .action([](const std::string& value) {
+        if (value == "naive" || value == "agent" || value == "joint")
+          return value;
+        throw std::runtime_error("--h_value: naive, agent or joint");
+      });
+  program.add_argument("--no_prune_windows")
+      .help(
+          "with STN, do not merge the states that differ only by waits that "
+          "cannot bind (see prune_windows)")
+      .default_value(false)
+      .implicit_value(true);
+  program.add_argument("--deadline_check")
+      .help(
+          "with absolute deadlines, discard a new state if some deadline "
+          "cannot be met: none | agent (each agent alone) | joint (also "
+          "waiting for the other agents)")
+      .default_value(std::string("agent"))
+      .action([](const std::string& value) {
+        if (value == "none" || value == "agent" || value == "joint")
+          return value;
+        throw std::runtime_error("--deadline_check: none, agent or joint");
+      });
+  program.add_argument("--no_early")
+      .help(
+          "with STN, disable the 'early' rule: an agent that would reach its "
+          "next waypoint before it can register it still gains PIBT priority")
+      .default_value(false)
+      .implicit_value(true);
   program.add_argument("-N", "--num").help("number of agents").required();
   program.add_argument("-s", "--seed")
       .help("seed")
@@ -110,6 +145,16 @@ int main(int argc, char* argv[])
   const auto priority = priority_name == "slack"        ? PRIO_SLACK
                         : priority_name == "slack_pibt" ? PRIO_SLACK_PIBT
                                                         : PRIO_DIST;
+  const auto early_rule = !program.get<bool>("no_early");
+  const auto prune = !program.get<bool>("no_prune_windows");
+  const auto dl_check_name = program.get<std::string>("deadline_check");
+  const auto deadline_check = dl_check_name == "none"    ? DL_NONE
+                              : dl_check_name == "joint" ? DL_JOINT
+                                                         : DL_AGENT;
+  const auto h_value_name = program.get<std::string>("h_value");
+  const auto h_value = h_value_name == "naive"   ? H_NAIVE
+                       : h_value_name == "agent" ? H_AGENT
+                                                 : H_JOINT;
   const auto stn_name = program.get<std::string>("stn");
   const auto private_depot = program.get<bool>("wp_private_depot");
   auto ins =
@@ -142,7 +187,8 @@ int main(int argc, char* argv[])
   const auto mem_limit_mb = std::stod(program.get<std::string>("mem_limit_mb"));
   const auto deadline = Deadline(time_limit_sec * 1000, mem_limit_mb);
   const auto solution = solve(ins, additional_info, verbose - 1, &deadline, &MT,
-                              objective, restart_rate, wp_reset, priority);
+                              objective, restart_rate, wp_reset, priority,
+                              early_rule, h_value, prune, deadline_check);
   const auto comp_time_ms = deadline.elapsed_ms();
 
   // failure

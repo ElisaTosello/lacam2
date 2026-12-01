@@ -95,6 +95,38 @@ std::vector<std::vector<int> > waypoint_deadlines(const Instance& ins,
                                                   DistTable& D,
                                                   const int target);
 
+// as get_completion_lower_bounds, but from the state (C, K, W) and with the
+// times relative to its time step (forward pass): completion[i] is a lower
+// bound on the time agent i needs to complete its sequence, with the travel
+// times, the windows in W and the lower bounds between pending events, also
+// of different agents; T is their maximum. Events already fired are ignored:
+// their effect on the others is in W (see advance_state). Without
+// constraints between agents, completion[i] is time_to_go. dead: the earliest
+// firing time of some event is beyond its deadline in W, i.e., no solution
+// from this state (also because of the other agents).
+struct EarliestTimes {
+  int T;
+  std::vector<int> completion;
+  bool dead;
+};
+EarliestTimes earliest_times(const Instance& ins, DistTable& D, const Config& C,
+                             const std::vector<uint>& K, const Windows& W);
+
+// as waypoint_deadlines, but from the state (C, K, W), relative to its time
+// step, with T = earliest_times(...).T as target (fw: already computed, or
+// nullptr): dl[i] is the latest time at which agent i can register its next
+// waypoint so that every agent completes by T and the deadlines in W are met
+// (backward pass); T for the final waypoint. Without absolute deadlines,
+// T - dl[i] is the same as T* - dl[i][K[i]] of waypoint_deadlines; it
+// differs when some deadline binds.
+struct NodeDeadlines {
+  int T;
+  std::vector<int> dl;
+};
+NodeDeadlines node_deadlines(const Instance& ins, DistTable& D, const Config& C,
+                             const std::vector<uint>& K, const Windows& W,
+                             const EarliestTimes* fw = nullptr);
+
 // drop the lower bounds of W implied by the travel times (they cannot bind):
 // states differing only by them have the same future, merging them keeps the
 // state space small and lets EXPLORED detect cycles
