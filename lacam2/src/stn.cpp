@@ -212,6 +212,45 @@ void TemporalNetwork::load(std::istream& is, const Instance& ins)
     for (uint p = 1; p < E; ++p)
       if (agent[p] != agent[e] && D[e][p] <= 0) preds[e].push_back(p);
   }
+
+  // topological order: an event that must follow x has strictly more
+  // predecessors than x (D is closed); ties, i.e., simultaneous events of the
+  // same agent, by agent and index
+  auto npred = std::vector<uint>(E, 0);
+  for (uint e = 1; e < E; ++e)
+    for (uint x = 1; x < E; ++x)
+      if (x != e && D[e][x] <= 0) ++npred[e];
+  order.clear();
+  for (uint e = 1; e < E; ++e) order.push_back(e);
+  std::sort(order.begin(), order.end(), [&](uint a, uint b) {
+    return std::make_tuple(npred[a], agent[a], index[a]) <
+           std::make_tuple(npred[b], agent[b], index[b]);
+  });
+  auto rank = std::vector<uint>(E, 0);
+  for (uint r = 0; r < order.size(); ++r) rank[order[r]] = r;
+  // direct precedences: x -> e is implied if some event y between them in
+  // the order gives the same bound, D[e][x] = D[e][y] + D[y][x]; y cannot
+  // fire before x (D[y][x] <= 0), so it is pending whenever x is
+  in_edges.assign(E, {});
+  out_edges.assign(E, {});
+  order_exact = true;
+  for (uint e = 1; e < E; ++e)
+    for (uint x = 1; x < E; ++x) {
+      if (x == e || D[e][x] > 0) continue;
+      bool implied = false;
+      if (rank[x] < rank[e]) {
+        for (uint r = rank[x] + 1; r < rank[e] && !implied; ++r) {
+          const auto y = order[r];
+          implied =
+              D[e][y] <= 0 && D[y][x] <= 0 && D[e][y] + D[y][x] == D[e][x];
+        }
+      } else {
+        order_exact = false;  // simultaneous events of the same agent
+      }
+      if (implied) continue;
+      in_edges[e].push_back({x, -D[e][x]});
+      out_edges[x].push_back({e, -D[e][x]});
+    }
   valid = true;
 }
 
@@ -433,58 +472,70 @@ std::vector<std::vector<int> > waypoint_deadlines(const Instance& ins,
   return dl;
 }
 
-// as in waypoint_deadlines, a safety bound on the number of rounds of the
-// fixed-point iterations
-static uint max_rounds(const Instance& ins)
-{
-  uint rounds = (ins.stn != nullptr ? ins.stn->E : 0) + 1;
-  for (uint i = 0; i < ins.N; ++i) rounds += ins.m(i);
-  return rounds;
-}
-
 EarliestTimes earliest_times(const Instance& ins, DistTable& D, const Config& C,
                              const std::vector<uint>& K, const Windows& W)
 {
   const auto S = ins.stn.get();  // nullptr: travel times only
-  const long long INF = TemporalNetwork::INF;
   const uint E = S != nullptr ? S->E : 0;
-  auto event = [&](uint i, uint k) {
-    return (S != nullptr && k + 1 < ins.m(i)) ? S->event_of[i][k] : -1;
-  };
-  auto pending = [&](uint x) { return !executed(*S, K, x); };
+  const auto N = ins.N;
 
-  // earliest firing time of each pending event, from its window, raised until
-  // a fixed point (see get_completion_lower_bounds), and earliest completion
-  thread_local std::vector<long long> est;
+  // earliest firing time of each pending event: from its window, raised by
+  // the arrival of its agent and by its direct predecessors, in topological
+  // order (one pass, unless simultaneous events of the same agent)
+  thread_local std::vector<long long> est, t_at;
+  thread_local std::vector<uint> k_at;
   est.assign(E, 0);
   for (auto& w : W) est[w.e] = w.lo;
-  auto res = EarliestTimes{0, std::vector<int>(ins.N, 0), false};
-  bool changed = true;
-  for (uint r = max_rounds(ins); changed && r-- > 0;) {
-    changed = false;
-    for (uint i = 0; i < ins.N; ++i) {
-      long long tau = 0;
-      auto pos = C[i];
-      for (uint k = K[i]; k < ins.m(i); ++k) {
-        tau += D.get_wp(i, k, pos);  // arrival at waypoint k
-        pos = ins.waypoints[i][k];
-        const int e = event(i, k);
-        if (e <= 0) continue;
-        // t_e >= t_x - D[e][x] for every pending event x
-        for (uint x = 1; x < E; ++x) {
-          if ((int)x != e && pending(x) && S->D[e][x] < INF)
-            tau = std::max(tau, est[x] - S->D[e][x]);
-        }
-        tau = std::max(tau, est[e]);
-        if (tau > est[e]) {
-          est[e] = tau;
-          changed = true;
-        }
-      }
-      res.completion[i] = (int)tau;
+  // agent i is at waypoint k_at[i] at time t_at[i] (arrival or registration)
+  auto reset = [&] {
+    t_at.assign(N, 0);
+    k_at.assign(N, 0);
+    for (uint i = 0; i < N; ++i) {
+      k_at[i] = K[i];
+      t_at[i] = D.get_wp(i, K[i], C[i]);
     }
+  };
+  // arrival at waypoint k >= k_at[i], along the sequence
+  auto arrival = [&](uint i, uint k) {
+    return t_at[i] + (long long)D.rem[i][k_at[i]] - (long long)D.rem[i][k];
+  };
+  // more passes only with simultaneous events of the same agent; if the
+  // values still change after |events| + 1 passes (as Bellman-Ford), the
+  // waits form a positive cycle with the travel times, e.g., simultaneous
+  // events on different cells: no solution
+  bool changed = true;
+  uint passes = 0;
+  bool cycle = false;
+  while (changed) {
+    if (passes++ > E) {
+      cycle = true;
+      break;
+    }
+    changed = false;
+    reset();
+    for (uint r = 0; r < (S != nullptr ? S->order.size() : 0); ++r) {
+      const auto e = S->order[r];
+      const auto i = S->agent[e], k = S->index[e];
+      if (K[i] > k) continue;  // fired
+      long long tau = std::max(est[e], arrival(i, k));
+      for (auto& [x, w] : S->in_edges[e])
+        if (K[S->agent[x]] <= S->index[x]) tau = std::max(tau, est[x] + w);
+      if (tau > est[e]) {
+        est[e] = tau;
+        changed = true;
+      }
+      t_at[i] = est[e];
+      k_at[i] = k;
+    }
+    if (S == nullptr || S->order_exact) break;
   }
-  for (auto c : res.completion) res.T = std::max(res.T, c);
+
+  auto res = EarliestTimes{0, std::vector<int>(N, 0), false};
+  for (uint i = 0; i < N; ++i) {
+    res.completion[i] = (int)arrival(i, ins.m(i) - 1);
+    res.T = std::max(res.T, res.completion[i]);
+  }
+  res.dead = cycle;
   for (auto& w : W)
     if (w.hi < TemporalNetwork::INF && est[w.e] > w.hi) res.dead = true;
   return res;
@@ -497,54 +548,51 @@ NodeDeadlines node_deadlines(const Instance& ins, DistTable& D, const Config& C,
   const auto S = ins.stn.get();  // nullptr: travel times only
   const long long INF = TemporalNetwork::INF;
   const uint E = S != nullptr ? S->E : 0;
-  auto event = [&](uint i, uint k) {
-    return (S != nullptr && k + 1 < ins.m(i)) ? S->event_of[i][k] : -1;
-  };
-  auto pending = [&](uint x) { return !executed(*S, K, x); };
+  const auto N = ins.N;
   const long long T = fw != nullptr ? fw->T : earliest_times(ins, D, C, K, W).T;
-  // deadlines of the pending events, relative to now
-  auto hi = std::vector<long long>(E, INF);
-  for (auto& w : W) hi[w.e] = w.hi;
-  const uint rounds = max_rounds(ins);
 
-  // backward from T: latest firing time of each pending event (see
-  // waypoint_deadlines), with the deadlines in W instead of those from the
-  // origin
-  auto lst = std::vector<long long>(E, INF);
-  for (uint x = 1; x < E; ++x)
-    if (pending(x)) lst[x] = std::min(T, hi[x]);
-  auto dl = std::vector<int>(ins.N, (int)T);
+  // latest firing time of each pending event (see waypoint_deadlines): by T,
+  // by its deadline in W, early enough for the rest of the sequence of its
+  // agent and for its direct successors, in reverse topological order
+  thread_local std::vector<long long> lst, l_at;
+  thread_local std::vector<uint> k_from;
+  lst.assign(E, INF);
+  for (uint x = 1; x < E; ++x) lst[x] = T;
+  for (auto& w : W) lst[w.e] = std::min(T, (long long)w.hi);
+  // agent i has to be at waypoint k_from[i] by l_at[i]
+  auto reset = [&] {
+    l_at.assign(N, T);
+    k_from.assign(N, 0);
+    for (uint i = 0; i < N; ++i) k_from[i] = ins.m(i) - 1;
+  };
+  // latest time at waypoint k <= k_from[i], along the sequence
+  auto latest = [&](uint i, uint k) {
+    return l_at[i] - ((long long)D.rem[i][k] - (long long)D.rem[i][k_from[i]]);
+  };
   bool changed = true;
-  for (uint r = rounds; changed && r-- > 0;) {
+  uint passes = 0;
+  while (changed && passes++ <= E) {  // see earliest_times
     changed = false;
-    // (a) travel times, backward along each remaining sequence
-    for (uint i = 0; i < ins.N; ++i) {
-      long long d = T;  // final waypoint
-      for (int k = (int)ins.m(i) - 2; k >= (int)K[i]; --k) {
-        d -= D.get_wp(i, k + 1, ins.waypoints[i][k]);
-        const int e = event(i, k);
-        if (e > 0) {
-          if (d < lst[e]) {
-            lst[e] = d;
-            changed = true;
-          }
-          d = lst[e];
-        }
+    reset();
+    for (int r = (S != nullptr ? (int)S->order.size() : 0) - 1; r >= 0; --r) {
+      const auto e = S->order[r];
+      const auto i = S->agent[e], k = S->index[e];
+      if (K[i] > k) continue;  // fired
+      long long l = std::min(lst[e], latest(i, k));
+      for (auto& [y, w] : S->out_edges[e])
+        if (K[S->agent[y]] <= S->index[y]) l = std::min(l, lst[y] - w);
+      if (l < lst[e]) {
+        lst[e] = l;
+        changed = true;
       }
-      dl[i] = (int)d;
+      l_at[i] = lst[e];
+      k_from[i] = k;
     }
-    // (b) STN, between pending events
-    for (uint a = 1; a < E; ++a) {
-      if (!pending(a)) continue;
-      for (uint b = 1; b < E; ++b) {
-        if (a == b || !pending(b) || S->D[a][b] >= INF) continue;
-        if (lst[a] + S->D[a][b] < lst[b]) {
-          lst[b] = lst[a] + S->D[a][b];
-          changed = true;
-        }
-      }
-    }
+    if (S == nullptr || S->order_exact) break;
   }
+
+  auto dl = std::vector<int>(N, (int)T);
+  for (uint i = 0; i < N; ++i) dl[i] = (int)latest(i, K[i]);
   return {(int)T, dl};
 }
 

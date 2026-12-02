@@ -994,3 +994,265 @@ TEST(STN, no_prune_windows)
     }
   }
 }
+
+// reference: the previous earliest_times and node_deadlines, fixed-point
+// iterations over the dense minimal network (all pairs of pending events)
+static uint dense_rounds(const Instance& ins)
+{
+  uint rounds = (ins.stn != nullptr ? ins.stn->E : 0) + 1;
+  for (uint i = 0; i < ins.N; ++i) rounds += ins.m(i);
+  return rounds;
+}
+
+static EarliestTimes earliest_times_dense(const Instance& ins, DistTable& D,
+                                          const Config& C,
+                                          const std::vector<uint>& K,
+                                          const Windows& W)
+{
+  const auto S = ins.stn.get();  // nullptr: travel times only
+  const long long INF = TemporalNetwork::INF;
+  const uint E = S != nullptr ? S->E : 0;
+  auto event = [&](uint i, uint k) {
+    return (S != nullptr && k + 1 < ins.m(i)) ? S->event_of[i][k] : -1;
+  };
+  auto pending = [&](uint x) { return K[S->agent[x]] <= S->index[x]; };
+
+  // earliest firing time of each pending event, from its window, raised until
+  // a fixed point (see get_completion_lower_bounds), and earliest completion
+  thread_local std::vector<long long> est;
+  est.assign(E, 0);
+  for (auto& w : W) est[w.e] = w.lo;
+  auto res = EarliestTimes{0, std::vector<int>(ins.N, 0), false};
+  bool changed = true;
+  for (uint r = dense_rounds(ins); changed && r-- > 0;) {
+    changed = false;
+    for (uint i = 0; i < ins.N; ++i) {
+      long long tau = 0;
+      auto pos = C[i];
+      for (uint k = K[i]; k < ins.m(i); ++k) {
+        tau += D.get_wp(i, k, pos);  // arrival at waypoint k
+        pos = ins.waypoints[i][k];
+        const int e = event(i, k);
+        if (e <= 0) continue;
+        // t_e >= t_x - D[e][x] for every pending event x
+        for (uint x = 1; x < E; ++x) {
+          if ((int)x != e && pending(x) && S->D[e][x] < INF)
+            tau = std::max(tau, est[x] - S->D[e][x]);
+        }
+        tau = std::max(tau, est[e]);
+        if (tau > est[e]) {
+          est[e] = tau;
+          changed = true;
+        }
+      }
+      res.completion[i] = (int)tau;
+    }
+  }
+  for (auto c : res.completion) res.T = std::max(res.T, c);
+  for (auto& w : W)
+    if (w.hi < TemporalNetwork::INF && est[w.e] > w.hi) res.dead = true;
+  return res;
+}
+
+static NodeDeadlines node_deadlines_dense(const Instance& ins, DistTable& D,
+                                          const Config& C,
+                                          const std::vector<uint>& K,
+                                          const Windows& W,
+                                          const EarliestTimes* fw)
+{
+  const auto S = ins.stn.get();  // nullptr: travel times only
+  const long long INF = TemporalNetwork::INF;
+  const uint E = S != nullptr ? S->E : 0;
+  auto event = [&](uint i, uint k) {
+    return (S != nullptr && k + 1 < ins.m(i)) ? S->event_of[i][k] : -1;
+  };
+  auto pending = [&](uint x) { return K[S->agent[x]] <= S->index[x]; };
+  const long long T =
+      fw != nullptr ? fw->T : earliest_times_dense(ins, D, C, K, W).T;
+  // deadlines of the pending events, relative to now
+  auto hi = std::vector<long long>(E, INF);
+  for (auto& w : W) hi[w.e] = w.hi;
+  const uint rounds = dense_rounds(ins);
+
+  // backward from T: latest firing time of each pending event (see
+  // waypoint_deadlines), with the deadlines in W instead of those from the
+  // origin
+  auto lst = std::vector<long long>(E, INF);
+  for (uint x = 1; x < E; ++x)
+    if (pending(x)) lst[x] = std::min(T, hi[x]);
+  auto dl = std::vector<int>(ins.N, (int)T);
+  bool changed = true;
+  for (uint r = rounds; changed && r-- > 0;) {
+    changed = false;
+    // (a) travel times, backward along each remaining sequence
+    for (uint i = 0; i < ins.N; ++i) {
+      long long d = T;  // final waypoint
+      for (int k = (int)ins.m(i) - 2; k >= (int)K[i]; --k) {
+        d -= D.get_wp(i, k + 1, ins.waypoints[i][k]);
+        const int e = event(i, k);
+        if (e > 0) {
+          if (d < lst[e]) {
+            lst[e] = d;
+            changed = true;
+          }
+          d = lst[e];
+        }
+      }
+      dl[i] = (int)d;
+    }
+    // (b) STN, between pending events
+    for (uint a = 1; a < E; ++a) {
+      if (!pending(a)) continue;
+      for (uint b = 1; b < E; ++b) {
+        if (a == b || !pending(b) || S->D[a][b] >= INF) continue;
+        if (lst[a] + S->D[a][b] < lst[b]) {
+          lst[b] = lst[a] + S->D[a][b];
+          changed = true;
+        }
+      }
+    }
+  }
+  return {(int)T, dl};
+}
+
+// random precedences between the events of different agents, compatible
+// with the sequences (edges only forward in a random interleaving of them),
+// lower bounds 0..4, some delays within a sequence; with abs_deadline > 0,
+// also a deadline on every third event
+static Instance make_random_dag(uint seed, int abs_deadline = 0)
+{
+  auto MT = std::mt19937(seed);
+  const uint N = 8, m = 3;
+  auto ins = Instance("./assets/random-32-32-10.map", &MT, N, m, true);
+  // event (i, k): timepoint 1 + i * m + k
+  auto inter = std::vector<uint>();  // timepoints, interleaving the sequences
+  auto next = std::vector<uint>(N, 0);
+  while (inter.size() < N * m) {
+    const auto i = get_random_int(&MT, 0, N - 1);
+    if (next[i] < m) inter.push_back(1 + i * m + next[i]++);
+  }
+  auto cons = std::vector<std::string>();
+  for (uint a = 0; a < inter.size(); ++a)
+    for (uint b = a + 1; b < inter.size(); ++b) {
+      const bool same = (inter[a] - 1) / m == (inter[b] - 1) / m;
+      if (get_random_float(&MT) < (same ? 0.3 : 0.08))
+        cons.push_back(std::to_string(inter[a]) + " " +
+                       std::to_string(inter[b]) + " " +
+                       std::to_string(get_random_int(&MT, 0, 4)) + " -");
+    }
+  if (abs_deadline > 0)
+    for (uint t = 1; t <= N * m; t += 3)
+      cons.push_back("0 " + std::to_string(t) + " - " +
+                     std::to_string(abs_deadline));
+  auto text = "timepoints " + std::to_string(N * m) + "\n";
+  for (uint i = 0; i < N; ++i)
+    for (uint k = 0; k < m; ++k)
+      text += std::to_string(i) + " " + std::to_string(k) + "\n";
+  text += "constraints " + std::to_string(cons.size()) + "\n";
+  for (auto& c : cons) text += c + "\n";
+  ins.stn = make_stn(ins, text);
+  return ins;
+}
+
+// direct precedences in topological order (one pass) give the same earliest
+// times, completion times, makespan, deadlines and dead flag as the fixed
+// point over the dense minimal network, in every state along the solutions
+TEST(STN, topological_equals_dense)
+{
+  auto make = std::vector<std::function<Instance()> >(
+      {make_chain_ins, make_two_agents_ins,
+       [] { return make_deadline_ins(17); },
+       // simultaneous drop and pickup (the same cell): not one pass
+       [] {
+         const auto X = xy(3, 0);
+         auto ins = make_ins({xy(0, 0), xy(7, 7)},
+                             {{X, X, xy(0, 0)}, {xy(5, 0), xy(7, 0)}});
+         ins.stn = make_stn(ins,
+                            "timepoints 3\n0 0\n0 1\n1 0\nconstraints 2\n"
+                            "1 2 0 0\n3 1 2 -\n");
+         return ins;
+       }});
+  for (uint seed = 0; seed < 4; ++seed) {
+    make.push_back([seed] { return make_random_chain(seed); });
+    make.push_back([seed] { return make_random_chain(seed, 200); });
+    make.push_back([seed] { return make_random_dag(seed); });
+    make.push_back([seed] { return make_random_dag(seed, 300); });
+  }
+  uint states = 0, not_exact = 0;
+  for (size_t n = 0; n < make.size(); ++n) {
+    const auto ins = make[n]();
+    ASSERT_TRUE(ins.stn->valid) << "n=" << n << " " << ins.stn->error;
+    if (!ins.stn->order_exact) ++not_exact;
+    auto D = DistTable(ins);
+    for (auto prio : {PRIO_DIST, PRIO_SLACK_PIBT}) {
+      auto MT = std::mt19937(n);
+      auto info = std::string();
+      const auto deadline = Deadline(3000);
+      const auto sol = solve(ins, info, 0, &deadline, &MT, OBJ_NONE, 0.001,
+                             WP_RESET_EACH, prio);
+      ASSERT_TRUE(is_feasible_solution(ins, sol, 1)) << "n=" << n;
+      auto K = std::vector<uint>();
+      auto W = Windows();
+      ASSERT_TRUE(initial_state(ins, K, W));
+      for (size_t t = 0; t < sol.size(); ++t) {
+        if (t > 0) {
+          ASSERT_TRUE(advance_state(ins, sol[t], K, W));
+        }
+        prune_windows(ins, D, sol[t], K, W);
+        const auto a = earliest_times(ins, D, sol[t], K, W);
+        const auto b = earliest_times_dense(ins, D, sol[t], K, W);
+        ASSERT_EQ(a.completion, b.completion) << "n=" << n << " t=" << t;
+        ASSERT_EQ(a.T, b.T);
+        ASSERT_EQ(a.dead, b.dead);
+        ASSERT_FALSE(a.dead);  // along a solution
+        const auto c = node_deadlines(ins, D, sol[t], K, W);
+        const auto d = node_deadlines_dense(ins, D, sol[t], K, W, nullptr);
+        ASSERT_EQ(c.T, d.T);
+        ASSERT_EQ(c.dl, d.dl) << "n=" << n << " t=" << t;
+        ++states;
+      }
+    }
+  }
+  ASSERT_GT(states, 1000u);
+  ASSERT_EQ(not_exact, 1u);  // the simultaneous events
+
+  // a dead state: the same flag
+  const auto ins = make_deadline_ins(14);
+  auto D = DistTable(ins);
+  auto K = std::vector<uint>();
+  auto W = Windows();
+  ASSERT_TRUE(initial_state(ins, K, W));
+  prune_windows(ins, D, ins.starts, K, W);
+  ASSERT_TRUE(earliest_times(ins, D, ins.starts, K, W).dead);
+  ASSERT_TRUE(earliest_times_dense(ins, D, ins.starts, K, W).dead);
+}
+
+// simultaneous events of an agent on different cells: the STN alone is
+// consistent, with the travel time between them it is not; the passes over
+// the events stop (no infinite loop) and the state is dead
+TEST(STN, simultaneous_different_cells)
+{
+  auto ins = make_ins({xy(0, 0)}, {{xy(3, 0), xy(5, 0), xy(0, 0)}});
+  ins.stn = make_stn(ins, "timepoints 2\n0 0\n0 1\nconstraints 1\n1 2 0 0\n");
+  ASSERT_TRUE(ins.stn->valid) << ins.stn->error;
+  ASSERT_FALSE(ins.stn->order_exact);
+  auto D = DistTable(ins);
+  auto K = std::vector<uint>();
+  auto W = Windows();
+  ASSERT_TRUE(initial_state(ins, K, W));
+  prune_windows(ins, D, ins.starts, K, W);
+  ASSERT_TRUE(earliest_times(ins, D, ins.starts, K, W).dead);
+  node_deadlines(ins, D, ins.starts, K, W);  // terminates
+
+  // no solution, with every check and objective (the joint check at once)
+  for (auto dc : {DL_NONE, DL_AGENT, DL_JOINT}) {
+    for (auto obj : {OBJ_NONE, OBJ_MAKESPAN}) {
+      auto info = std::string();
+      const auto deadline = Deadline(3000);
+      const auto sol =
+          solve(ins, info, 0, &deadline, nullptr, obj, 0.001, WP_RESET_EACH,
+                PRIO_SLACK_PIBT, true, H_JOINT, true, dc);
+      ASSERT_TRUE(sol.empty());
+    }
+  }
+}

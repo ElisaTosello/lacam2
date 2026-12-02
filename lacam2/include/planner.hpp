@@ -190,7 +190,7 @@ struct Planner {
           const PriorityMode _priority = PRIO_DIST,
           const bool _early_rule = true, const HValue _h_value = H_JOINT,
           const bool _prune_windows = true,
-          const DeadlineCheck _deadline_check = DL_AGENT);
+          const DeadlineCheck _deadline_check = DL_JOINT);
   ~Planner();
   Solution solve(std::string& additional_info);
   void expand_lowlevel_tree(HNode* H, const LNodePtr& L);

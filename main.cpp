@@ -70,7 +70,7 @@ int main(int argc, char* argv[])
           "with absolute deadlines, discard a new state if some deadline "
           "cannot be met: none | agent (each agent alone) | joint (also "
           "waiting for the other agents)")
-      .default_value(std::string("agent"))
+      .default_value(std::string("joint"))
       .action([](const std::string& value) {
         if (value == "none" || value == "agent" || value == "joint")
           return value;
@@ -149,8 +149,8 @@ int main(int argc, char* argv[])
   const auto prune = !program.get<bool>("no_prune_windows");
   const auto dl_check_name = program.get<std::string>("deadline_check");
   const auto deadline_check = dl_check_name == "none"    ? DL_NONE
-                              : dl_check_name == "joint" ? DL_JOINT
-                                                         : DL_AGENT;
+                              : dl_check_name == "agent" ? DL_AGENT
+                                                         : DL_JOINT;
   const auto h_value_name = program.get<std::string>("h_value");
   const auto h_value = h_value_name == "naive"   ? H_NAIVE
                        : h_value_name == "agent" ? H_AGENT

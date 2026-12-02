@@ -17,4 +17,4 @@ Solution solve(const Instance& ins, std::string& additional_info,
                const PriorityMode priority = PRIO_DIST,
                const bool early_rule = true, const HValue h_value = H_JOINT,
                const bool prune_windows = true,
-               const DeadlineCheck deadline_check = DL_AGENT);
+               const DeadlineCheck deadline_check = DL_JOINT);

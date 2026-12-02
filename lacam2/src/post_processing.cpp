@@ -206,12 +206,14 @@ std::vector<int> get_completion_lower_bounds(const Instance& ins,
   const auto S = ins.stn.get();  // nullptr: no temporal constraint
   const long long INF = TemporalNetwork::INF;
   // earliest firing time of each event (origin: 0), raised until a fixed
-  // point; it is reached since the network is consistent, i.e., it has no
-  // positive cycle
+  // point; it is reached if the waits form no positive cycle with the travel
+  // times (the STN alone is consistent, but, e.g., simultaneous events of an
+  // agent on different cells are not). Bounded as Bellman-Ford: the values
+  // reached are lower bounds anyway
   auto est = std::vector<long long>(S != nullptr ? S->E : 0, 0);
   auto C = std::vector<int>(ins.N, 0);
   bool changed = true;
-  while (changed) {
+  for (uint r = 0; changed && r <= est.size(); ++r) {
     changed = false;
     for (uint i = 0; i < ins.N; ++i) {
       long long tau = 0;

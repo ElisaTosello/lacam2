@@ -112,7 +112,7 @@ constraints 3
 - The output file has an additional `events=` line, the time each waypoint is registered, `t;t;...|...` per agent.
 - 'Early' rule: an agent that would reach its next waypoint before it can register it keeps its PIBT priority (no +1), so it yields to the others; `--no_early` disables it.
 - States that differ only by waits that cannot bind are merged (`prune_windows`); `--no_prune_windows` disables it.
-- `--deadline_check none|agent|joint` (default `agent`): with absolute deadlines, a new state is discarded if some deadline cannot be met, by each agent alone or also waiting for the others; with `none`, only when a deadline is missed.
+- `--deadline_check none|agent|joint` (default `joint`): with absolute deadlines, a new state is discarded if some deadline cannot be met, by each agent alone or also waiting for the others; with `none`, only when a deadline is missed.
 - `soc_lb_stn` and `makespan_lb_stn` in the output file are lower bounds that include the waits imposed by the STN (earliest firing time of every event, precedences between agents included), unlike `soc_lb` and `makespan_lb`; without STN they are equal.
 
 

@@ -37,6 +37,17 @@ struct TemporalNetwork {
   std::vector<std::vector<int> > D;
   // preds[e]: events of other agents that must fire no later than e
   std::vector<std::vector<uint> > preds;
+  // precedence graph for earliest_times and node_deadlines: x precedes e by
+  // at least w = -D[e][x] >= 0 (D[e][x] <= 0), only the direct ones, i.e.,
+  // not implied through an event between x and e in 'order' (a topological
+  // order of the events). The other finite D[e][x] > 0 come from the
+  // absolute windows (see load) and cannot bind in a state that can still
+  // meet its deadlines. in_edges[e]: (x, w); out_edges[x]: (e, w).
+  std::vector<uint> order;
+  std::vector<std::vector<std::pair<uint, int> > > in_edges, out_edges;
+  // no edge against 'order' (only simultaneous events of the same agent):
+  // one pass in 'order' reaches the fixed point
+  bool order_exact;
   bool has_deadline;  // some event has a finite upper bound
   bool valid;
   std::string error;
@@ -102,8 +113,9 @@ std::vector<std::vector<int> > waypoint_deadlines(const Instance& ins,
 // of different agents; T is their maximum. Events already fired are ignored:
 // their effect on the others is in W (see advance_state). Without
 // constraints between agents, completion[i] is time_to_go. dead: the earliest
-// firing time of some event is beyond its deadline in W, i.e., no solution
-// from this state (also because of the other agents).
+// firing time of some event is beyond its deadline in W, or the waits form a
+// positive cycle with the travel times (simultaneous events of an agent on
+// different cells), i.e., no solution from this state.
 struct EarliestTimes {
   int T;
   std::vector<int> completion;
